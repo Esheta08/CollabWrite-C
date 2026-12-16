@@ -1,0 +1,709 @@
+/*
+ * CollabWrite full-screen editor (ncurses).
+ *
+ *   ./editor [server-ip] [user-name] [document]
+ *
+ * Keeps its own copy of the document (doc_sync.c), so typing is instant and
+ * other people's changes appear as they happen. One thread: poll() waits for
+ * either a key press or data from the server.
+ */
+#include <ctype.h>
+#include <errno.h>
+#include <locale.h>
+#include <ncurses.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <termios.h>
+
+#include "doc_sync.h"
+#include "network.h"
+
+#define MAX_LINE 4000          /* longest line the editor will build */
+#define MAX_USERS 64
+#define GUTTER 6               /* "1234" + marker + space */
+#undef CTRL
+#define CTRL(k) ((k) & 0x1f)
+
+typedef struct { char name[40]; int line; } User;
+
+static DocSync doc;
+static int sock = -1;
+static char me[40] = "";
+static char docname[80] = "default";
+static const char *want_doc = NULL;    /* document named on the command line */
+
+static int cy, cx;                     /* cursor: line, byte column */
+static int top, left;                  /* scroll position */
+static int last_cursor_sent = -1;
+
+static User users[MAX_USERS];
+static int nusers;
+static int users_expect = 0;           /* lines of a USERS reply still to read */
+
+static char status_msg[512];
+static char suggestions[256];          /* "word1 word2 ..." from SUGGEST */
+static char suggest_prefix[128];       /* the prefix they complete */
+static char asked_prefix[128];         /* last AUTOCOMPLETE sent */
+
+/* Overlay: a box showing a multi-line reply (VERSIONS, HISTORY, ...) or help. */
+static char **ov_lines;
+static int ov_n, ov_expect, ov_scroll, ov_visible;
+static char ov_title[256];
+
+static int prompting;                  /* typing a server command at the bottom */
+static char prompt_buf[1024];
+static int prompt_len;
+
+static char inbuf[1 << 16];
+static size_t inlen;
+
+/* ---------- small helpers ---------- */
+
+static void set_status(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(status_msg, sizeof(status_msg), fmt, ap);
+    va_end(ap);
+}
+
+static void send_line(const char *fmt, ...) {
+    char buf[MAX_LINE + 128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0 || n >= (int)sizeof(buf) - 1) return;
+    buf[n++] = '\n';
+    send_all(sock, buf, (size_t)n);
+}
+
+static const char *line_at(int i) {
+    return (i >= 0 && i < doc.n) ? doc.lines[i] : "";
+}
+
+static void clamp_cursor(void) {
+    if (cy >= doc.n) cy = doc.n > 0 ? doc.n - 1 : 0;
+    if (cy < 0) cy = 0;
+    int len = (int)strlen(line_at(cy));
+    if (cx > len) cx = len;
+    if (cx < 0) cx = 0;
+}
+
+static void ov_clear(void) {
+    for (int i = 0; i < ov_n; i++) free(ov_lines[i]);
+    free(ov_lines);
+    ov_lines = NULL;
+    ov_n = ov_expect = ov_scroll = 0;
+}
+
+static void ov_add(const char *line) {
+    char **grown = realloc(ov_lines, sizeof(char *) * (size_t)(ov_n + 1));
+    if (!grown) return;
+    ov_lines = grown;
+    ov_lines[ov_n++] = strdup(line);
+}
+
+static void ov_begin(const char *title, int expect) {
+    ov_clear();
+    snprintf(ov_title, sizeof(ov_title), "%s", title);
+    ov_expect = expect;
+    ov_visible = 1;
+}
+
+/* ---------- users and cursors ---------- */
+
+static User *find_user(const char *name) {
+    for (int i = 0; i < nusers; i++)
+        if (strcmp(users[i].name, name) == 0) return &users[i];
+    return NULL;
+}
+
+static void set_user(const char *name, int line) {
+    if (strcmp(name, me) == 0) return;
+    User *u = find_user(name);
+    if (!u && nusers < MAX_USERS) {
+        u = &users[nusers++];
+        snprintf(u->name, sizeof(u->name), "%s", name);
+    }
+    if (u) u->line = line;
+}
+
+static void remove_user(const char *name) {
+    User *u = find_user(name);
+    if (u) *u = users[--nusers];
+}
+
+/* Keep a line number on the same text when a line is inserted/deleted. */
+static int shift_line(int line, int type, int pos) {
+    if (type == INSERT_OP && pos <= line) return line + 1;
+    if (type == DELETE_OP && pos < line) return line - 1;
+    return line;
+}
+
+/* ---------- local editing ---------- */
+
+/* Make sure there is a line to type into. */
+static void ensure_line(void) {
+    if (doc.n == 0) sync_local(&doc, INSERT_OP, 0, "");
+}
+
+static void set_line(int i, const char *text) {
+    sync_local(&doc, UPDATE_OP, i, text);
+}
+
+static void request_suggestions(void) {
+    const char *l = line_at(cy);
+    int start = cx;
+    while (start > 0 && isalpha((unsigned char)l[start - 1])) start--;
+    int len = cx - start;
+    if (len < 2 || len >= (int)sizeof(asked_prefix)) {
+        suggestions[0] = suggest_prefix[0] = asked_prefix[0] = '\0';
+        return;
+    }
+    char prefix[128];
+    memcpy(prefix, l + start, (size_t)len);
+    prefix[len] = '\0';
+    if (strcmp(prefix, asked_prefix) != 0) {
+        snprintf(asked_prefix, sizeof(asked_prefix), "%s", prefix);
+        send_line("AUTOCOMPLETE %s", prefix);
+    }
+}
+
+static void insert_text(const char *s) {
+    if (!doc.loaded || doc.load_next_doc) return;
+    ensure_line();
+    const char *l = line_at(cy);
+    size_t len = strlen(l), add = strlen(s);
+    if (len + add > MAX_LINE) {
+        set_status("Line too long");
+        return;
+    }
+    char buf[MAX_LINE + 1];
+    memcpy(buf, l, (size_t)cx);
+    memcpy(buf + cx, s, add);
+    memcpy(buf + cx + add, l + cx, len - (size_t)cx + 1);
+    set_line(cy, buf);
+    cx += (int)add;
+    request_suggestions();
+}
+
+static void accept_suggestion(void) {
+    size_t plen = strlen(suggest_prefix);
+    /* Only if the word before the cursor is still that prefix. */
+    if (suggestions[0] && plen > 0 && (size_t)cx >= plen &&
+        strncasecmp(line_at(cy) + cx - plen, suggest_prefix, plen) == 0) {
+        /* The first suggestion that adds something (the prefix itself may be a word). */
+        char copy[sizeof(suggestions)];
+        snprintf(copy, sizeof(copy), "%s", suggestions);
+        for (char *w = strtok(copy, " "); w; w = strtok(NULL, " ")) {
+            if (strlen(w) > plen) {
+                insert_text(w + plen);
+                suggestions[0] = '\0';
+                return;
+            }
+        }
+    }
+    insert_text("    ");
+}
+
+static void key_enter(void) {
+    if (!doc.loaded || doc.load_next_doc) return;
+    ensure_line();
+    const char *l = line_at(cy);
+    char leftpart[MAX_LINE + 1], rightpart[MAX_LINE + 1];
+    snprintf(leftpart, sizeof(leftpart), "%.*s", cx, l);
+    snprintf(rightpart, sizeof(rightpart), "%s", l + cx);
+    set_line(cy, leftpart);
+    sync_local(&doc, INSERT_OP, cy + 1, rightpart);
+    cy++;
+    cx = 0;
+    suggestions[0] = '\0';
+}
+
+static void key_backspace(void) {
+    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    const char *l = line_at(cy);
+    if (cx > 0) {
+        char buf[MAX_LINE + 1];
+        snprintf(buf, sizeof(buf), "%.*s%s", cx - 1, l, l + cx);
+        set_line(cy, buf);
+        cx--;
+        request_suggestions();
+    } else if (cy > 0) {
+        const char *prev = line_at(cy - 1);
+        size_t plen = strlen(prev);
+        if (plen + strlen(l) > MAX_LINE) return;
+        char buf[MAX_LINE + 1];
+        snprintf(buf, sizeof(buf), "%s%s", prev, l);
+        set_line(cy - 1, buf);
+        sync_local(&doc, DELETE_OP, cy, NULL);
+        cy--;
+        cx = (int)plen;
+    }
+}
+
+static void key_delete(void) {
+    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    const char *l = line_at(cy);
+    int len = (int)strlen(l);
+    char buf[MAX_LINE + 1];
+    if (cx < len) {
+        snprintf(buf, sizeof(buf), "%.*s%s", cx, l, l + cx + 1);
+        set_line(cy, buf);
+    } else if (cy + 1 < doc.n) {
+        if (strlen(l) + strlen(line_at(cy + 1)) > MAX_LINE) return;
+        snprintf(buf, sizeof(buf), "%s%s", l, line_at(cy + 1));
+        set_line(cy, buf);
+        sync_local(&doc, DELETE_OP, cy + 1, NULL);
+    }
+}
+
+static void key_kill_line(void) {
+    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    sync_local(&doc, DELETE_OP, cy, NULL);
+    clamp_cursor();
+}
+
+/* ---------- messages from the server ---------- */
+
+static void show_help(void) {
+    static const char *help[] = {
+        "Type to edit. Changes are shared as you type.",
+        "",
+        "Arrows, Home/End (or Ctrl+A/Ctrl+E), PgUp/PgDn   move",
+        "Enter / Backspace / Delete     split / join lines",
+        "Tab            accept the first suggestion (else 4 spaces)",
+        "Ctrl+K         delete the current line",
+        "Ctrl+S         save a version (SNAP)",
+        "Ctrl+Z/Ctrl+Y  undo / redo (shared by everyone in the document)",
+        "Ctrl+W         who is here and which line they are on",
+        "Ctrl+P         type any server command, e.g. VERSIONS, DIFF 1,",
+        "               RESTORE 2, HISTORY 20, BLAME, OPEN notes, LIST",
+        "Ctrl+G         this help",
+        "Ctrl+Q         quit",
+        "",
+        "Letters in the margin show where other people's cursors are.",
+    };
+    ov_begin("Help", 0);
+    for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++) ov_add(help[i]);
+}
+
+/* Replies that carry a count of following lines: show them in the overlay. */
+static int multiline_count(const char *line) {
+    int n, a, d;
+    char tag[16];
+    if (sscanf(line, "%15s %d", tag, &n) == 2 &&
+        (!strcmp(tag, "DOCS") || !strcmp(tag, "HISTORY") || !strcmp(tag, "BLAME") ||
+         !strcmp(tag, "VERSIONS") || !strcmp(tag, "DOC")))
+        return n;
+    if (strncmp(line, "DIFF ", 5) == 0) {
+        const char *plus = strstr(line, " +");
+        if (plus && sscanf(plus, " +%d -%d", &a, &d) == 2) return a + d;
+    }
+    return -1;
+}
+
+static void handle_server_line(char *raw) {
+    if (ov_expect > 0) {                       /* body of a multi-line reply */
+        ov_add(raw);
+        ov_expect--;
+        return;
+    }
+    if (users_expect > 0) {                    /* body of a USERS reply */
+        char name[40];
+        int line;
+        if (sscanf(raw, "%39s line %d", name, &line) == 2) set_user(name, line);
+        users_expect--;
+        return;
+    }
+
+    char line[MAX_LINE + 256];
+    snprintf(line, sizeof(line), "%s", raw);
+    SyncEvent ev = sync_handle_line(&doc, raw);
+
+    switch (ev.kind) {
+        case SYNC_EV_LOADED:
+            clamp_cursor();
+            last_cursor_sent = -1;
+            set_status("Opened '%s' (rev %ld, %d lines)", docname, doc.rev, doc.n);
+            return;
+        case SYNC_EV_REMOTE:
+            if (ev.type != SYNC_NOOP) {
+                cy = shift_line(cy, ev.type, ev.pos);
+                for (int i = 0; i < nusers; i++) users[i].line = shift_line(users[i].line, ev.type, ev.pos);
+                if (ev.user) set_user(ev.user, ev.pos);
+                clamp_cursor();
+            }
+            return;
+        case SYNC_EV_DROPPED:
+            set_status("Someone deleted that line first; your change to it was dropped");
+            return;
+        case SYNC_EV_RESYNC:
+            send_line("GET");
+            set_status("Out of step with the server: reloading the document");
+            return;
+        case SYNC_EV_ACKED:
+        case SYNC_EV_CONSUMED:
+            return;
+        case SYNC_EV_NONE:
+            break;
+    }
+
+    char a[64], b[64];
+    int n;
+    if (sscanf(line, "WELCOME %39s", a) == 1) {
+        snprintf(me, sizeof(me), "%s", a);
+    } else if (sscanf(line, "OPENED %79s", docname) == 1) {
+        nusers = 0;
+        send_line("WHO");
+    } else if (sscanf(line, "JOIN %63s", a) == 1) {
+        set_user(a, 0);
+        set_status("%s joined", a);
+    } else if (sscanf(line, "LEAVE %63s", a) == 1) {
+        remove_user(a);
+        set_status("%s left", a);
+    } else if (sscanf(line, "RENAME %63s %63s", a, b) == 2) {
+        User *u = find_user(a);
+        if (u) snprintf(u->name, sizeof(u->name), "%s", b);
+        set_status("%s is now %s", a, b);
+    } else if (sscanf(line, "CURSOR %63s %d", a, &n) == 2) {
+        set_user(a, n);
+    } else if (sscanf(line, "USERS %d", &n) == 1) {
+        nusers = 0;
+        users_expect = n;
+    } else if (strncmp(line, "SUGGEST ", 8) == 0) {
+        snprintf(suggest_prefix, sizeof(suggest_prefix), "%s", asked_prefix);
+        snprintf(suggestions, sizeof(suggestions), "%s", line + 8);
+        for (char *p = suggestions; *p; p++) if (*p == ',') *p = ' ';
+    } else if (strncmp(line, "ERR invalid line", 16) == 0) {
+        /* a CURSOR we sent raced with an edit; harmless */
+    } else if ((n = multiline_count(line)) >= 0) {
+        ov_begin(line, n);
+    } else {
+        set_status("%s", line);                /* SNAPSHOT, RESTORED, CONFLICT, ERR, ... */
+        if (strncmp(line, "ERR no such document", 20) == 0 && want_doc) {
+            send_line("NEW %s", want_doc);     /* first time: create it */
+            want_doc = NULL;
+        }
+    }
+}
+
+static int read_server(void) {
+    ssize_t r = recv(sock, inbuf + inlen, sizeof(inbuf) - 1 - inlen, 0);
+    if (r <= 0) return -1;
+    inlen += (size_t)r;
+    size_t start = 0;
+    char *nl;
+    while ((nl = memchr(inbuf + start, '\n', inlen - start)) != NULL) {
+        *nl = '\0';
+        handle_server_line(inbuf + start);
+        start = (size_t)(nl - inbuf) + 1;
+    }
+    memmove(inbuf, inbuf + start, inlen - start);
+    inlen -= start;
+    if (inlen == sizeof(inbuf) - 1) inlen = 0;   /* absurdly long line: drop it */
+    return 0;
+}
+
+/* ---------- drawing ---------- */
+
+static void put_text(int y, int x, const char *s, int maxw) {
+    for (int i = 0; s[i] && i < maxw; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        mvaddch(y, x + i, (ch >= 32 && ch < 127) ? ch : '?');
+    }
+}
+
+static void draw(void) {
+    int H, W;
+    getmaxyx(stdscr, H, W);
+    erase();
+    int rows = H - 3 > 1 ? H - 3 : 1;
+    int textw = W - GUTTER > 1 ? W - GUTTER : 1;
+
+    /* keep the cursor on screen */
+    if (cy < top) top = cy;
+    if (cy >= top + rows) top = cy - rows + 1;
+    if (cx < left) left = cx;
+    if (cx >= left + textw) left = cx - textw + 1;
+
+    /* title bar */
+    char title[512], who[256] = "";
+    for (int i = 0; i < nusers; i++) {
+        size_t l = strlen(who);
+        snprintf(who + l, sizeof(who) - l, "%s%s", i ? ", " : "", users[i].name);
+    }
+    const char *state = !doc.loaded || doc.load_next_doc ? "loading"
+                      : sync_busy(&doc) ? "saving..." : "saved";
+    snprintf(title, sizeof(title), " CollabWrite | %s | rev %ld | %s | you: %s%s%s",
+             docname, doc.rev, state, me, nusers ? " | here: " : "", who);
+    attron(COLOR_PAIR(1) | A_BOLD);
+    mvhline(0, 0, ' ', W);
+    put_text(0, 0, title, W);
+    attroff(COLOR_PAIR(1) | A_BOLD);
+
+    /* text with line numbers and other people's cursors */
+    for (int r = 0; r < rows; r++) {
+        int i = top + r;
+        if (i >= doc.n) {
+            attron(A_DIM);
+            mvaddch(1 + r, 0, '~');
+            attroff(A_DIM);
+            continue;
+        }
+        attron(A_DIM);
+        mvprintw(1 + r, 0, "%4d", i);
+        attroff(A_DIM);
+        for (int u = 0; u < nusers; u++) {
+            if (users[u].line == i) {
+                attron(COLOR_PAIR(2) | A_BOLD);
+                mvaddch(1 + r, 4, (chtype)toupper((unsigned char)users[u].name[0]));
+                attroff(COLOR_PAIR(2) | A_BOLD);
+                break;
+            }
+        }
+        const char *l = doc.lines[i];
+        if ((int)strlen(l) > left) put_text(1 + r, GUTTER, l + left, textw);
+    }
+
+    /* suggestions / hint */
+    attron(COLOR_PAIR(3));
+    mvhline(H - 2, 0, ' ', W);
+    char hint[512];
+    if (suggestions[0]) snprintf(hint, sizeof(hint), " Tab: %s", suggestions);
+    else snprintf(hint, sizeof(hint), " Ctrl+G help   Ctrl+P command   Ctrl+S save version   Ctrl+Q quit");
+    put_text(H - 2, 0, hint, W);
+    attroff(COLOR_PAIR(3));
+
+    /* status or prompt */
+    if (prompting) {
+        mvprintw(H - 1, 0, "command> ");
+        put_text(H - 1, 9, prompt_buf, W - 10);
+    } else {
+        put_text(H - 1, 0, status_msg, W - 1);
+    }
+
+    /* overlay */
+    if (ov_visible) {
+        int bw = W - 6 > 20 ? W - 6 : W, bh = H - 4 > 5 ? H - 4 : H;
+        int bx = (W - bw) / 2, by = (H - bh) / 2;
+        int inner = bh - 3;
+        attron(COLOR_PAIR(4));
+        for (int y = by; y < by + bh; y++) mvhline(y, bx, ' ', bw);
+        attron(A_BOLD);
+        put_text(by, bx + 1, ov_title, bw - 2);
+        attroff(A_BOLD);
+        for (int k = 0; k < inner && ov_scroll + k < ov_n; k++)
+            put_text(by + 1 + k, bx + 1, ov_lines[ov_scroll + k], bw - 2);
+        put_text(by + bh - 1, bx + 1, "Up/Down/PgUp/PgDn scroll, any other key closes", bw - 2);
+        attroff(COLOR_PAIR(4));
+        curs_set(0);
+    } else {
+        curs_set(1);
+        if (prompting) move(H - 1, 9 + prompt_len);
+        else move(1 + cy - top, GUTTER + cx - left);
+    }
+    refresh();
+}
+
+/* ---------- keys ---------- */
+
+static int handle_key(int ch) {
+    int H, W;
+    getmaxyx(stdscr, H, W);
+    (void)W;
+    int page = H - 4 > 1 ? H - 4 : 1;
+
+    if (ov_visible) {
+        if (ch == KEY_UP && ov_scroll > 0) ov_scroll--;
+        else if (ch == KEY_DOWN && ov_scroll + 1 < ov_n) ov_scroll++;
+        else if (ch == KEY_PPAGE) ov_scroll = ov_scroll > page ? ov_scroll - page : 0;
+        else if (ch == KEY_NPAGE) ov_scroll = ov_scroll + page < ov_n ? ov_scroll + page : ov_scroll;
+        else if (ch != KEY_RESIZE) ov_visible = 0;
+        return 0;
+    }
+
+    if (prompting) {
+        if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            prompting = 0;
+            if (prompt_len > 0) send_line("%s", prompt_buf);
+        } else if (ch == 27 || ch == CTRL('c')) {
+            prompting = 0;
+        } else if ((ch == KEY_BACKSPACE || ch == 127 || ch == 8) && prompt_len > 0) {
+            prompt_buf[--prompt_len] = '\0';
+        } else if (ch >= 32 && ch < 127 && prompt_len < (int)sizeof(prompt_buf) - 1) {
+            prompt_buf[prompt_len++] = (char)ch;
+            prompt_buf[prompt_len] = '\0';
+        }
+        return 0;
+    }
+
+    switch (ch) {
+        case CTRL('q'): case CTRL('c'): return 1;
+        case KEY_UP:    cy--; clamp_cursor(); break;
+        case KEY_DOWN:  if (cy + 1 < doc.n) cy++; clamp_cursor(); break;
+        case KEY_LEFT:
+            if (cx > 0) cx--;
+            else if (cy > 0) { cy--; cx = (int)strlen(line_at(cy)); }
+            break;
+        case KEY_RIGHT:
+            if (cx < (int)strlen(line_at(cy))) cx++;
+            else if (cy + 1 < doc.n) { cy++; cx = 0; }
+            break;
+        case KEY_HOME: case CTRL('a'): cx = 0; break;
+        case KEY_END:  case CTRL('e'): cx = (int)strlen(line_at(cy)); break;
+        case KEY_PPAGE: cy -= page; clamp_cursor(); break;
+        case KEY_NPAGE: cy += page; clamp_cursor(); break;
+        case '\n': case '\r': case KEY_ENTER: key_enter(); break;
+        case KEY_BACKSPACE: case 127: case 8: key_backspace(); break;
+        case KEY_DC: key_delete(); break;
+        case '\t': accept_suggestion(); break;
+        case CTRL('k'): key_kill_line(); break;
+        case CTRL('s'): send_line("SNAP"); break;
+        case CTRL('z'): send_line("UNDO"); break;
+        case CTRL('y'): send_line("REDO"); break;
+        case CTRL('w'):
+            send_line("WHO");
+            ov_begin("Who is here (line numbers start at 0)", 0);
+            for (int i = 0; i < nusers; i++) {
+                char row[96];
+                snprintf(row, sizeof(row), "%-32s line %d", users[i].name, users[i].line);
+                ov_add(row);
+            }
+            {
+                char row[96];
+                snprintf(row, sizeof(row), "%-32s line %d (you)", me, cy);
+                ov_add(row);
+            }
+            break;
+        case CTRL('p'): prompting = 1; prompt_len = 0; prompt_buf[0] = '\0'; break;
+        case CTRL('g'): case KEY_F(1): show_help(); break;
+        case KEY_RESIZE: break;
+        case 27: {
+            /* A key ncurses didn't recognise (ESC [ ... or ESC O ...): discard
+             * the rest of the sequence instead of typing it into the text. */
+            int next = getch();
+            if (next == '[' || next == 'O') {
+                int k;
+                while ((k = getch()) != ERR && !(k >= 0x40 && k <= 0x7e)) { }
+            }
+            break;
+        }
+        default:
+            if (ch >= 32 && ch < 127) {
+                char s[2] = { (char)ch, 0 };
+                insert_text(s);
+            }
+    }
+    if (ch != '\t' && !(ch >= 32 && ch < 127) && ch != KEY_BACKSPACE && ch != 127 && ch != 8)
+        suggestions[0] = asked_prefix[0] = '\0';
+    clamp_cursor();
+    return 0;
+}
+
+/* ---------- main ---------- */
+
+int main(int argc, char **argv) {
+    const char *ip = argc >= 2 ? argv[1] : "127.0.0.1";
+    const char *name = argc >= 3 ? argv[2] : NULL;
+    want_doc = argc >= 4 ? argv[3] : NULL;
+
+    signal(SIGPIPE, SIG_IGN);
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(PORT);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        fprintf(stderr, "Invalid server address: %s\n", ip);
+        return 1;
+    }
+    if (sock < 0 || connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("connect");
+        return 1;
+    }
+    sync_init(&doc);
+    if (name) send_line("LOGIN %s", name);
+    if (want_doc) send_line("OPEN %s", want_doc);
+
+    setlocale(LC_ALL, "");
+    setenv("ESCDELAY", "25", 1);
+    initscr();
+    raw();                     /* Ctrl+Q/S/Z/C come to us as keys */
+    {
+        /* Ctrl+S / Ctrl+Q must not pause / resume the terminal's output. */
+        struct termios t;
+        if (tcgetattr(STDIN_FILENO, &t) == 0) {
+            t.c_iflag &= ~(tcflag_t)(IXON | IXOFF | IXANY);
+            tcsetattr(STDIN_FILENO, TCSANOW, &t);
+        }
+    }
+    noecho();
+    keypad(stdscr, TRUE);
+    nodelay(stdscr, TRUE);
+    if (has_colors()) {
+        start_color();
+        use_default_colors();
+        init_pair(1, COLOR_BLACK, COLOR_CYAN);     /* title */
+        init_pair(2, COLOR_YELLOW, -1);            /* other cursors */
+        init_pair(3, COLOR_BLACK, COLOR_WHITE);    /* hint bar */
+        init_pair(4, COLOR_WHITE, COLOR_BLUE);     /* overlay */
+    }
+    set_status("Connected to %s. Ctrl+G for help.", ip);
+
+    int quit = 0, lost = 0;
+    time_t last_who = time(NULL);
+    while (!quit) {
+        /* send our next edit as soon as the previous one is acknowledged */
+        char *out = sync_take_outgoing(&doc);
+        if (out) {
+            send_all(sock, out, strlen(out));
+            free(out);
+        }
+        if (cy != last_cursor_sent && doc.loaded && !sync_busy(&doc) && doc.n > 0) {
+            send_line("CURSOR %d", cy);
+            last_cursor_sent = cy;
+        }
+        if (time(NULL) - last_who >= 5) {          /* refresh everyone's cursor */
+            send_line("WHO");
+            last_who = time(NULL);
+        }
+        draw();
+
+        struct pollfd fds[2] = { { 0, POLLIN, 0 }, { sock, POLLIN, 0 } };
+        if (poll(fds, 2, 250) < 0 && errno != EINTR) break;
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (read_server() < 0) { lost = 1; break; }
+        }
+        int ch;
+        while (!quit && (ch = getch()) != ERR) quit = handle_key(ch);
+    }
+
+    /* Quitting with edits still on their way: give them a moment to arrive. */
+    time_t give_up = time(NULL) + 3;
+    while (!lost && sync_busy(&doc) && time(NULL) < give_up) {
+        char *out = sync_take_outgoing(&doc);
+        if (out) {
+            send_all(sock, out, strlen(out));
+            free(out);
+        }
+        struct pollfd fd = { sock, POLLIN, 0 };
+        if (poll(&fd, 1, 200) > 0 && read_server() < 0) lost = 1;
+    }
+
+    endwin();
+    if (lost) fprintf(stderr, "Disconnected from server.\n");
+    if (sync_busy(&doc)) fprintf(stderr, "Note: your last changes may not have reached the server.\n");
+    close(sock);
+    sync_free(&doc);
+    ov_clear();
+    return lost;
+}

@@ -1,6 +1,7 @@
 # Build outputs
 /server
 /client
+/editor
 /SourceCode/server
 /SourceCode/client
 *.o

@@ -14,11 +14,12 @@ demonstrates how real-time editors work under the hood.
 
 ## Build
 
-Requires a C compiler, POSIX threads and SQLite 3 (macOS or Linux).
-macOS ships SQLite; on Debian/Ubuntu install it with `sudo apt install libsqlite3-dev`.
+Requires a C compiler, POSIX threads, SQLite 3 and ncurses (macOS or Linux).
+macOS ships both; on Debian/Ubuntu install them with
+`sudo apt install libsqlite3-dev libncurses-dev`.
 
 ```bash
-make            # builds ./server and ./client
+make            # builds ./server, ./client and ./editor
 make tsan       # build with ThreadSanitizer (finds data races)
 make asan       # build with AddressSanitizer (finds memory bugs)
 make clean
@@ -34,9 +35,36 @@ Run both from the project root so they find `SourceCode/words.txt`.
 ./client                    # connects to 127.0.0.1 as a guest
 ./client 127.0.0.1 alice    # connects and logs in as alice
 ./client 192.168.1.20 bob   # connects to another machine on the LAN
+./editor 127.0.0.1 alice notes   # full-screen editor on document "notes" (created if missing)
 ```
 
 Stop the server with Ctrl+C.
+
+## Full-screen editor
+
+`./editor [server-ip] [name] [document]` opens a document in the terminal. Everyone's changes
+appear as they happen; the title bar shows the document, its revision, whether your changes have
+reached the server ("saving..." / "saved") and who else is there, and a letter in the margin
+marks the line each of them is on.
+
+| Key | Action |
+|-----|--------|
+| Arrows, Home/End (Ctrl+A/Ctrl+E), PgUp/PgDn | move |
+| Enter / Backspace / Delete | split / join lines |
+| Tab | accept the suggested word shown at the bottom (otherwise 4 spaces) |
+| Ctrl+K | delete the current line |
+| Ctrl+S | save a version (`SNAP`) |
+| Ctrl+Z / Ctrl+Y | undo / redo (the document's shared history) |
+| Ctrl+W | who is here, and on which line |
+| Ctrl+P | run any server command, e.g. `VERSIONS`, `DIFF 1`, `RESTORE 2`, `HISTORY 20`, `OPEN notes`; replies with several lines open in a scrollable box |
+| Ctrl+G | help |
+| Ctrl+Q | quit |
+
+Text is ASCII. The editor keeps its own copy of the document, so typing never waits for the
+network: `SourceCode/doc_sync.c` applies your edits at once, sends them one at a time as
+`@<rev>` edits, and adjusts incoming changes against the ones still on their way, using the
+mirror image of the server's rules, so every copy ends up with the same text. If it ever finds
+itself out of step it reloads the document with `GET`.
 
 ## Documents and storage
 
@@ -89,6 +117,8 @@ The server then adjusts the position for every change made after that revision, 
 - a line deleted above your position moves you up one line;
 - if the line you meant to delete or update was deleted, your edit is dropped and you get
   `CONFLICT dropped ...` (the other user's delete already reached you as an `APPLY`);
+  any other `@rev` edit that can't be applied (revision too old or too new, position out of
+  range) also gets `CONFLICT dropped ...`, never a plain `ERR`;
 - if you and someone else both updated the same line, yours is applied last and you get
   `CONFLICT overwrote ...`.
 
@@ -97,9 +127,17 @@ Alice, not having seen that yet, sends `@7 UPD 2 hello`. The server turns it int
 which is still the line Alice meant.
 
 The server remembers the last 1024 changes of each document (and only changes since it started);
-an older revision gets `ERR ... too old; send GET to resync`. To keep this correct, a client should
-have at most one `@rev` edit waiting at a time: send the next one after the `APPLY` for the
-previous one has come back, using the newest revision it has seen.
+an older revision gets `CONFLICT dropped ... too old; send GET to resync`.
+
+The sender of an applied `@rev` edit gets `ACK <rev> <op> <pos>` (with the final position)
+instead of its own `APPLY`; everyone else gets the `APPLY`. So a client keeping its own copy
+receives an `APPLY` only for changes it has not made itself, including the results of its own
+`UNDO`, `REDO` and `RESTORE`, which are sent to everyone as `APPLY`. To keep this correct, a
+client should have at most one `@rev` edit waiting at a time: send the next one after the `ACK`
+or `CONFLICT dropped` for the previous one, using the newest revision it has seen.
+
+Text after the position is taken as-is after a single space, so `INS 0     indented` keeps
+its leading spaces.
 
 ## Protocol
 
@@ -111,7 +149,7 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `INS <pos> <text>` | `APPLY <rev> <user> INS <pos> <text>` to clients in the same document |
 | `DEL <pos>` | `APPLY <rev> <user> DEL <pos>` to clients in the same document |
 | `UPD <pos> <text>` | `APPLY <rev> <user> UPD <pos> <text>` to clients in the same document |
-| `@<rev> INS/DEL/UPD ...` | as above, with the position adjusted for changes since `<rev>`; may also send `CONFLICT ...` to the sender |
+| `@<rev> INS/DEL/UPD ...` | as above, with the position adjusted for changes since `<rev>`, except that the sender gets `ACK <rev> <op> <pos>` instead of the `APPLY`; or `CONFLICT dropped ...` to the sender only; may also send `CONFLICT overwrote ...` to the sender |
 | `UNDO` / `REDO` | the resulting change as `APPLY <rev> <user> INS/DEL/UPD ...` to clients in the same document |
 | `SNAP [label]` | `SNAPSHOT <user> v<id> [label]` to clients in the same document |
 | `VERSIONS` | `VERSIONS <count>` then the version tree, one version per line |

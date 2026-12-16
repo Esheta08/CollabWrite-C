@@ -421,14 +421,23 @@ static void move_cursors(Document *d, Client *editor, int type, int pos) {
 
 /* Tell everyone in the room about a change, in the same format for edits,
  * undos and redos. Caller holds d->lock. */
+static const char *op_name(int type) {
+    return type == INSERT_OP ? "INS" : type == DELETE_OP ? "DEL" : "UPD";
+}
+
 /* Tell the room about the change that produced revision rev, and remember it
- * so later edits based on older revisions can be adjusted. Caller holds d->lock. */
-static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text) {
+ * so later edits based on older revisions can be adjusted. Caller holds d->lock.
+ * With ack set (an @rev edit), the author gets "ACK <rev> <op> <pos>" instead of
+ * the APPLY: a client keeping its own copy has already applied its edit, and
+ * this way every APPLY it receives is a change it has not applied yet. */
+static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text, int ack) {
+    Client *skip = ack ? by : NULL;
     switch (type) {
-        case INSERT_OP: broadcast_docf(d, NULL, "APPLY %ld %s INS %d %s\n", rev, by->user, pos, new_text); break;
-        case DELETE_OP: broadcast_docf(d, NULL, "APPLY %ld %s DEL %d\n", rev, by->user, pos); break;
-        case UPDATE_OP: broadcast_docf(d, NULL, "APPLY %ld %s UPD %d %s\n", rev, by->user, pos, new_text); break;
+        case INSERT_OP: broadcast_docf(d, skip, "APPLY %ld %s INS %d %s\n", rev, by->user, pos, new_text); break;
+        case DELETE_OP: broadcast_docf(d, skip, "APPLY %ld %s DEL %d\n", rev, by->user, pos); break;
+        case UPDATE_OP: broadcast_docf(d, skip, "APPLY %ld %s UPD %d %s\n", rev, by->user, pos, new_text); break;
     }
+    if (ack) replyf(by, "ACK %ld %s %d\n", rev, op_name(type), pos);
     OpRecord *r = &d->recent[rev % OT_WINDOW];
     r->type = type;
     r->pos = pos;
@@ -464,8 +473,18 @@ static int parse_pos(char **p, int *pos) {
 
 /* INS / DEL / UPD. The edit is saved to SQLite first; only if that succeeds is
  * it applied in memory and broadcast, so memory and disk never disagree. */
-static const char *op_name(int type) {
-    return type == INSERT_OP ? "INS" : type == DELETE_OP ? "DEL" : "UPD";
+/* Parse the line number of an edit. Exactly one space separates it from the
+ * text, so text keeps its leading spaces (indentation). */
+static int parse_edit_pos(char **p, int *pos) {
+    char *end;
+    if (!isdigit((unsigned char)**p)) return -1;
+    errno = 0;
+    long v = strtol(*p, &end, 10);
+    if (end == *p || errno || v < 0 || v > INT_MAX || (*end && *end != ' ')) return -1;
+    if (*end == ' ') end++;
+    *pos = (int)v;
+    *p = end;
+    return 0;
 }
 
 /* base_rev is the revision the client's position refers to, or -1 to mean
@@ -473,37 +492,40 @@ static const char *op_name(int type) {
  * is adjusted for each of them in order (see ot.h). */
 static void edit_command(Client *c, int type, char *args, const char *usage, long base_rev) {
     int pos;
-    if (parse_pos(&args, &pos) < 0) {
+    if (parse_edit_pos(&args, &pos) < 0) {
         replyf(c, "ERR usage: %s\n", usage);
         return;
     }
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
 
+    /* An @rev edit that is not applied always gets a "CONFLICT dropped" reply
+     * (never a plain ERR), so a client waiting for its ACK knows to stop waiting. */
     int orig_pos = pos;
+    const char *what = op_name(type);
     char overwrote[USER_NAME_MAX + 1] = "";
     long overwrote_rev = 0;
     if (base_rev >= 0) {
         long oldest = d->load_rev > d->rev - OT_WINDOW ? d->load_rev : d->rev - OT_WINDOW;
         if (base_rev > d->rev || base_rev < oldest) {
-            long cur = d->rev;
-            pthread_mutex_unlock(&d->lock);
-            if (base_rev > cur)
-                replyf(c, "ERR revision %ld is newer than the document (rev %ld)\n", base_rev, cur);
+            if (base_rev > d->rev)
+                replyf(c, "CONFLICT dropped %s %d @%ld: revision %ld is newer than the document (rev %ld)\n",
+                       what, orig_pos, base_rev, base_rev, d->rev);
             else
-                replyf(c, "ERR revision %ld is too old (oldest usable is %ld); send GET to resync\n",
-                       base_rev, oldest);
+                replyf(c, "CONFLICT dropped %s %d @%ld: revision %ld is too old (oldest usable is %ld); "
+                       "send GET to resync\n", what, orig_pos, base_rev, base_rev, oldest);
+            pthread_mutex_unlock(&d->lock);
             return;
         }
         for (long r = base_rev + 1; r <= d->rev; r++) {
             const OpRecord *done = &d->recent[r % OT_WINDOW];
             int res = ot_transform(type, &pos, done->type, done->pos);
             if (res == OT_DROP) {
-                char who[USER_NAME_MAX + 1];
-                snprintf(who, sizeof(who), "%s", done->user);
-                pthread_mutex_unlock(&d->lock);
+                /* Replied under the lock, so it reaches the client in order
+                 * with the APPLY messages around it. */
                 replyf(c, "CONFLICT dropped %s %d @%ld: that line was deleted by %s at rev %ld\n",
-                       op_name(type), orig_pos, base_rev, who, r);
+                       what, orig_pos, base_rev, done->user, r);
+                pthread_mutex_unlock(&d->lock);
                 return;
             }
             if (res == OT_OVERWRITE) {
@@ -515,8 +537,11 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
 
     int limit = d->buf->line_count + (type == INSERT_OP ? 1 : 0);
     if (pos >= limit) {
+        if (base_rev >= 0)
+            replyf(c, "CONFLICT dropped %s %d @%ld: invalid position %d\n", what, orig_pos, base_rev, pos);
+        else
+            replyf(c, "ERR invalid position %d\n", pos);
         pthread_mutex_unlock(&d->lock);
-        replyf(c, "ERR invalid position %d\n", pos);
         return;
     }
     const char *old_text = (type == INSERT_OP) ? NULL : getLine(d->buf, pos);
@@ -524,8 +549,11 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
 
     long rev = storage_record_edit(d->id, c->user, "edit", type, pos, old_text, new_text);
     if (rev < 0) {
+        if (base_rev >= 0)
+            replyf(c, "CONFLICT dropped %s %d @%ld: could not save edit\n", what, orig_pos, base_rev);
+        else
+            replyf(c, "ERR could not save edit\n");
         pthread_mutex_unlock(&d->lock);
-        replyf(c, "ERR could not save edit\n");
         return;
     }
     d->rev = rev;
@@ -534,7 +562,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
         case DELETE_OP: deleteLine(d->buf, pos); break;
         case UPDATE_OP: updateLine(d->buf, pos, args); break;
     }
-    announce(d, c, rev, type, pos, new_text);
+    announce(d, c, rev, type, pos, new_text, base_rev >= 0);
     pthread_mutex_unlock(&d->lock);
 
     if (overwrote[0])
@@ -576,7 +604,7 @@ static void undo_redo_command(Client *c, int is_undo) {
     /* op only moves between the undo and redo stacks, so its text stays valid. */
     if (is_undo) undo(d->buf);
     else redo(d->buf);
-    announce(d, c, rev, type, op->position, new_text);
+    announce(d, c, rev, type, op->position, new_text, 0);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -804,7 +832,7 @@ static void restore_command(Client *c, char *args) {
         for (int i = 0; i < n_edits; i++) {
             if (edits[i].type == DELETE_OP) deleteLine(d->buf, edits[i].pos);
             else insertLine(d->buf, edits[i].pos, edits[i].new_text);
-            announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].new_text);
+            announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].new_text, 0);
         }
         if (n_edits > 0) clearHistory(d->buf);
         d->rev = new_rev;
