@@ -3,17 +3,48 @@
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <ctype.h>
 
 #include "network.h"
-#include "trie_suggest.h"  
+#include "trie_suggest.h"
 
-int sockfd;
-int use_local_suggestions = 1; 
+#ifndef DICT_FILE
+#define DICT_FILE "words.txt"
+#endif
 
-void *recv_thread(void *arg) {
-    char buf[BUFSIZE * 2];
+static int sockfd;
+static int use_local_suggestions = 1;
+
+/* Commands the server understands. Anything else is not sent. */
+static const char *SERVER_COMMANDS[] = {
+    "INS", "DEL", "UPD", "UNDO", "REDO", "SNAP", "GET", "PRINT",
+    "AUTOCOMPLETE", "AUTOCORRECT", NULL
+};
+
+/* Length of the first word of line. */
+static size_t first_word_len(const char *line) {
+    size_t n = 0;
+    while (line[n] && !isspace((unsigned char)line[n])) n++;
+    return n;
+}
+
+static int is_word(const char *line, const char *word) {
+    size_t n = first_word_len(line);
+    return n == strlen(word) && strncmp(line, word, n) == 0;
+}
+
+static int is_server_command(const char *line) {
+    for (int i = 0; SERVER_COMMANDS[i]; i++)
+        if (is_word(line, SERVER_COMMANDS[i])) return 1;
+    return 0;
+}
+
+static void *recv_thread(void *arg) {
+    (void)arg;
+    char buf[BUFSIZE];
     ssize_t n;
     while ((n = recv(sockfd, buf, sizeof(buf) - 1, 0)) > 0) {
         buf[n] = '\0';
@@ -25,36 +56,64 @@ void *recv_thread(void *arg) {
     return NULL;
 }
 
-void try_autocomplete(const char *input) {
+/* Show completions for the last word of input. */
+static void try_autocomplete(const char *input) {
     if (!use_local_suggestions) return;
 
+    const char *last = input + strlen(input);
+    while (last > input && !isspace((unsigned char)last[-1])) last--;
+
     char prefix[128];
-    int len = strlen(input);
-    int i = len - 1, j = 0;
-
-    
-    while (i >= 0 && !isspace((unsigned char)input[i])) i--;
-    strncpy(prefix, input + i + 1, sizeof(prefix) - 1);
+    strncpy(prefix, last, sizeof(prefix) - 1);
     prefix[sizeof(prefix) - 1] = 0;
+    if (strlen(prefix) < 2) return;
 
-    if (strlen(prefix) >= 2) {
-        int n;
-        Suggestion **s = get_autocomplete(prefix, 5, &n);
-        if (n > 0) {
-            printf("\nSuggestions for '%s': ", prefix);
-            for (int k = 0; k < n; k++) {
-                printf("%s ", s[k]->word);
-            }
-            printf("\n>> ");
-            fflush(stdout);
-        }
-        free_suggestions_array(s, n);
+    int n = 0;
+    Suggestion **s = get_autocomplete(prefix, 5, &n);
+    if (n > 0) {
+        printf("Suggestions for '%s': ", prefix);
+        for (int k = 0; k < n; k++) printf("%s ", s[k]->word);
+        printf("\n");
     }
+    free_suggestions_array(s, n);
+}
+
+static void local_autocorrect(const char *line) {
+    const char *arg = line + first_word_len(line);
+    while (isspace((unsigned char)*arg)) arg++;
+    if (!*arg) {
+        printf("Usage: COR <word>\n");
+        return;
+    }
+    int count = 0;
+    Suggestion **arr = get_autocorrect(arg, 2, 5, &count);
+    printf("Autocorrect suggestions for '%s':\n", arg);
+    if (count == 0) printf("  (none)\n");
+    for (int i = 0; i < count; ++i)
+        printf("  %s (dist=%d, freq=%d)\n", arr[i]->word, arr[i]->dist, arr[i]->freq);
+    free_suggestions_array(arr, count);
+}
+
+static void load_local_dictionary(const char *path) {
+    trie_init();
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "Could not open dictionary %s; local suggestions disabled.\n", path);
+        use_local_suggestions = 0;
+        return;
+    }
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) {
+        buf[strcspn(buf, "\r\n")] = 0;
+        trie_insert(buf, 1);
+    }
+    fclose(f);
 }
 
 int main(int argc, char **argv) {
-    const char *server_ip = "127.0.0.1";
-    if (argc >= 2) server_ip = argv[1];
+    const char *server_ip = (argc >= 2) ? argv[1] : "127.0.0.1";
+
+    signal(SIGPIPE, SIG_IGN);   /* a dropped connection shouldn't kill the client */
 
     sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) {
@@ -62,82 +121,62 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct sockaddr_in serv = {0};
+    struct sockaddr_in serv;
+    memset(&serv, 0, sizeof(serv));
     serv.sin_family = AF_INET;
     serv.sin_port = htons(PORT);
-    inet_pton(AF_INET, server_ip, &serv.sin_addr);
+    if (inet_pton(AF_INET, server_ip, &serv.sin_addr) != 1) {
+        fprintf(stderr, "Invalid server address: %s\n", server_ip);
+        return 1;
+    }
 
     if (connect(sockfd, (struct sockaddr *)&serv, sizeof(serv)) < 0) {
         perror("connect");
         return 1;
     }
 
+    load_local_dictionary(DICT_FILE);
+
     printf("Connected to server %s:%d\n", server_ip, PORT);
+    printf("\nCommands:\n");
+    printf("  INS <pos> <text>      insert line at pos (0-based)\n");
+    printf("  DEL <pos>             delete line at pos\n");
+    printf("  UPD <pos> <text>      replace line at pos\n");
+    printf("  UNDO / REDO / SNAP / GET / PRINT\n");
+    printf("  AUTOCOMPLETE <prefix> / AUTOCORRECT <word>   (ask the server)\n");
+    printf("  COR <word>            autocorrect using the local dictionary\n");
+    printf("  QUIT\n");
+    printf("Anything else is not sent: it shows completions for its last word.\n\n");
+
     pthread_t tid;
     pthread_create(&tid, NULL, recv_thread, NULL);
 
-    if (use_local_suggestions) {
-        trie_init();
-        FILE *f = fopen("words.txt", "r");
-        char buf[512];
-        while (f && fgets(buf, sizeof(buf), f)) {
-            buf[strcspn(buf, "\r\n")] = 0;
-            trie_insert(buf, 1);
-        }
-        if (f) fclose(f);
-    }
-
-    printf("\nCommands:\n");
-    printf("INS <pos> <text>      - insert line at pos (0-based)\n");
-    printf("DEL <pos>             - delete line at pos\n");
-    printf("UPD <pos> <text>      - update line at pos\n");
-    printf("UNDO / REDO / SNAP / GET / PRINT / QUIT\n");
-    printf("(Autocomplete active — start typing a word to see suggestions), COR for autocorrect\n\n");
-
     char line[BUFSIZE];
-
     while (1) {
         printf(">> ");
+        fflush(stdout);
         if (!fgets(line, sizeof(line), stdin)) break;
-
         line[strcspn(line, "\r\n")] = 0;
+        if (line[0] == '\0') continue;
 
-        if (strncmp(line, "QUIT", 4) == 0) {
-            close(sockfd);
+        if (is_word(line, "QUIT")) break;
+
+        if (is_word(line, "COR")) {
+            local_autocorrect(line);
+            continue;
+        }
+
+        if (!is_server_command(line)) {
+            try_autocomplete(line);
+            continue;
+        }
+
+        size_t len = strlen(line);
+        line[len] = '\n';  /* send command and newline in one write */
+        if (send_all(sockfd, line, len + 1) < 0) {
+            perror("send");
             break;
         }
-            
-    if (strncmp(line, "COR", 3) == 0) {
-        char *arg = line + 4; 
-        int count = 0;
-        Suggestion **arr = get_autocorrect(arg, 2, 5, &count);
-
-        printf("\nAutocorrect suggestions for '%s':\n", arg);
-        for (int i = 0; i < count; ++i) {
-            printf("%s (dist=%d, freq=%d)\n", arr[i]->word, arr[i]->dist, arr[i]->freq);
-        }
-
-        free_suggestions_array(arr, count);
-
-        continue; 
-    }
-
-
-        if (strncmp(line, "INS", 3) != 0 &&
-    strncmp(line, "DEL", 3) != 0 &&
-    strncmp(line, "UPD", 3) != 0 &&
-    strncmp(line, "UNDO", 4) != 0 &&
-    strncmp(line, "REDO", 4) != 0 &&
-    strncmp(line, "SNAP", 4) != 0 &&
-    strncmp(line, "GET", 3) != 0 &&
-    strncmp(line, "PRINT", 5) != 0 &&
-    strncmp(line, "COR", 3) != 0) {   
-    try_autocomplete(line);            
-}
-
-
-        send(sockfd, line, strlen(line), 0);
-        send(sockfd, "\n", 1, 0);
     }
 
     close(sockfd);

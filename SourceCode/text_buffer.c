@@ -4,10 +4,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+static char *xstrdup(const char *s) {
+    char *d = strdup(s ? s : "");
+    if (!d) {
+        fprintf(stderr, "Memory allocation failed\n");
+        exit(1);
+    }
+    return d;
+}
+
 TextBuffer* createBuffer() {
     TextBuffer *buffer = (TextBuffer*)malloc(sizeof(TextBuffer));
     if (!buffer) {
-        printf("Memory allocation failed for TextBuffer\n");
+        fprintf(stderr, "Memory allocation failed for TextBuffer\n");
         exit(1);
     }
     buffer->head = buffer->tail = NULL;
@@ -19,104 +28,102 @@ TextBuffer* createBuffer() {
 
 LineNode* createLineNode(const char *text) {
     LineNode *newNode = (LineNode*)malloc(sizeof(LineNode));
-    newNode->line = (char*)malloc(strlen(text) + 1);
-    if (newNode->line == NULL) {
-    printf("Memory allocation failed\n");
-    exit(1);
+    if (!newNode) {
+        fprintf(stderr, "Memory allocation failed\n");
+        exit(1);
     }
-    strcpy(newNode->line, text);
+    newNode->line = xstrdup(text);
     newNode->prev = newNode->next = NULL;
     return newNode;
 }
-void insertLine(TextBuffer *buffer, int position, const char *text) {
-    if (position < 0 || position > buffer->line_count) return;
-    LineNode *newNode = createLineNode(text);
-    if (buffer->line_count == 0)
-    {
-    buffer->head = buffer->tail = newNode;
-    }
-    else if (position == 0) 
-    {
-    newNode->next = buffer->head;
-    buffer->head->prev = newNode; 
-    buffer->head = newNode; 
-    }
-    else if (position == buffer->line_count) 
-    { buffer->tail->next = newNode; 
-      newNode->prev = buffer->tail; 
-      buffer->tail = newNode; 
-    }
-    else { 
-        LineNode *curr = buffer->head; 
-        for(int i=0;i<position-1;i++){
-        curr=curr->next;
-        }
-        newNode->next=curr->next; 
-        newNode->prev=curr; 
-        curr->next->prev=newNode; 
-        curr->next=newNode; 
-    }
 
-    buffer->line_count++;
-
-    EditOperation *op = (EditOperation*)malloc(sizeof(EditOperation));
-    op->type = INSERT_OP;
-    op->position = position;
-    op->oldText = NULL;
-    op->newText = (char*)malloc(strlen(text)+1); strcpy(op->newText, text);
-    pushOperation(buffer->undoStack, op);
-
-    freeStack(buffer->redoStack);
-    buffer->redoStack = createStack();
+static LineNode *node_at(TextBuffer *buffer, int position) {
+    LineNode *curr = buffer->head;
+    for (int i = 0; i < position && curr; i++) curr = curr->next;
+    return curr;
 }
 
-void deleteLine(TextBuffer *buffer, int position) {
-    if (position < 0 || position >= buffer->line_count) 
-    return;
+/* --- Raw edits: change the text only, never touch undo/redo history --- */
 
-    LineNode *curr = buffer->head;
-    for(int i=0;i<position;i++) curr=curr->next;
+static void raw_insert(TextBuffer *buffer, int position, const char *text) {
+    LineNode *newNode = createLineNode(text);
+    if (buffer->line_count == 0) {
+        buffer->head = buffer->tail = newNode;
+    } else if (position == 0) {
+        newNode->next = buffer->head;
+        buffer->head->prev = newNode;
+        buffer->head = newNode;
+    } else if (position == buffer->line_count) {
+        buffer->tail->next = newNode;
+        newNode->prev = buffer->tail;
+        buffer->tail = newNode;
+    } else {
+        LineNode *curr = node_at(buffer, position - 1);
+        newNode->next = curr->next;
+        newNode->prev = curr;
+        curr->next->prev = newNode;
+        curr->next = newNode;
+    }
+    buffer->line_count++;
+}
 
-    EditOperation *op = (EditOperation*)malloc(sizeof(EditOperation));
-    op->type = DELETE_OP;
-    op->position = position;
-    op->oldText = (char*)malloc(strlen(curr->line)+1); strcpy(op->oldText, curr->line);
-    op->newText = NULL;
-    pushOperation(buffer->undoStack, op);
-
-    freeStack(buffer->redoStack);
-    buffer->redoStack = createStack();
-
+/* Removes the line and returns its text (caller frees). */
+static char *raw_delete(TextBuffer *buffer, int position) {
+    LineNode *curr = node_at(buffer, position);
     if (curr->prev) curr->prev->next = curr->next;
     else buffer->head = curr->next;
     if (curr->next) curr->next->prev = curr->prev;
     else buffer->tail = curr->prev;
-    free(curr->line); free(curr);
+    char *text = curr->line;
+    free(curr);
     buffer->line_count--;
+    return text;
+}
+
+/* Replaces the line's text and returns the old text (caller frees). */
+static char *raw_update(TextBuffer *buffer, int position, const char *newText) {
+    LineNode *curr = node_at(buffer, position);
+    char *old = curr->line;
+    curr->line = xstrdup(newText);
+    return old;
+}
+
+/* Record a new user edit: push it on the undo stack and drop the redo history.
+ * Takes ownership of oldText/newText. */
+static void record(TextBuffer *buffer, int type, int position, char *oldText, char *newText) {
+    EditOperation *op = (EditOperation*)malloc(sizeof(EditOperation));
+    if (!op) {
+        fprintf(stderr, "Memory allocation failed\n");
+        exit(1);
+    }
+    op->type = type;
+    op->position = position;
+    op->oldText = oldText;
+    op->newText = newText;
+    op->next = NULL;
+    pushOperation(buffer->undoStack, op);
+    clearStack(buffer->redoStack);
+}
+
+/* --- Public edits: change the text and record history --- */
+
+void insertLine(TextBuffer *buffer, int position, const char *text) {
+    if (position < 0 || position > buffer->line_count) return;
+    raw_insert(buffer, position, text);
+    record(buffer, INSERT_OP, position, NULL, xstrdup(text));
+}
+
+void deleteLine(TextBuffer *buffer, int position) {
+    if (position < 0 || position >= buffer->line_count) return;
+    char *old = raw_delete(buffer, position);
+    record(buffer, DELETE_OP, position, old, NULL);
 }
 
 void updateLine(TextBuffer *buffer, int position, const char *newText) {
     if (position < 0 || position >= buffer->line_count) return;
-
-    LineNode *curr = buffer->head; 
-    for(int i=0;i<position;i++) 
-    curr=curr->next;
-
-    EditOperation *op = (EditOperation*)malloc(sizeof(EditOperation));
-    op->type = UPDATE_OP;
-    op->position = position;
-    op->oldText = (char*)malloc(strlen(curr->line)+1); strcpy(op->oldText, curr->line);
-    op->newText = (char*)malloc(strlen(newText)+1); strcpy(op->newText, newText);
-    pushOperation(buffer->undoStack, op);
-
-    freeStack(buffer->redoStack);
-    buffer->redoStack = createStack();
-
-    free(curr->line);
-    curr->line = (char*)malloc(strlen(newText)+1);
-    strcpy(curr->line, newText);
+    char *old = raw_update(buffer, position, newText);
+    record(buffer, UPDATE_OP, position, old, xstrdup(newText));
 }
-
 
 void printBuffer(TextBuffer *buffer) {
     LineNode *curr = buffer->head;
@@ -129,6 +136,7 @@ void printBuffer(TextBuffer *buffer) {
 }
 
 void freeBuffer(TextBuffer *buffer) {
+    if (!buffer) return;
     LineNode *curr = buffer->head;
     while (curr) {
         LineNode *temp = curr;
@@ -136,68 +144,62 @@ void freeBuffer(TextBuffer *buffer) {
         free(temp->line);
         free(temp);
     }
+    freeStack(buffer->undoStack);
+    freeStack(buffer->redoStack);
     free(buffer);
 }
-void undo(TextBuffer *buffer) {
-    if (isStackEmpty(buffer->undoStack)) {
-        printf("Nothing to undo.\n");
-        return;
-    }
+
+/* Undo applies the inverse of the last edit WITHOUT recording it as a new edit,
+ * so repeated UNDOs walk back through history and REDO stays available. */
+const EditOperation* undo(TextBuffer *buffer) {
+    if (isStackEmpty(buffer->undoStack)) return NULL;
 
     EditOperation *op = popOperation(buffer->undoStack);
-
-    switch(op->type) {
-        case INSERT_OP: deleteLine(buffer, op->position); break;
-        case DELETE_OP: insertLine(buffer, op->position, op->oldText); break;
-        case UPDATE_OP: updateLine(buffer, op->position, op->oldText); break;
+    switch (op->type) {
+        case INSERT_OP: free(raw_delete(buffer, op->position)); break;
+        case DELETE_OP: raw_insert(buffer, op->position, op->oldText); break;
+        case UPDATE_OP: free(raw_update(buffer, op->position, op->oldText)); break;
     }
-
     pushOperation(buffer->redoStack, op);
+    return op;
 }
 
-void redo(TextBuffer *buffer) {
-    if (isStackEmpty(buffer->redoStack)) {
-        printf("Nothing to redo.\n");
-        return;
-    }
+const EditOperation* redo(TextBuffer *buffer) {
+    if (isStackEmpty(buffer->redoStack)) return NULL;
 
     EditOperation *op = popOperation(buffer->redoStack);
-
-    switch(op->type) {
-        case INSERT_OP: insertLine(buffer, op->position, op->newText); break;
-        case DELETE_OP: deleteLine(buffer, op->position); break;
-        case UPDATE_OP: updateLine(buffer, op->position, op->newText); break;
+    switch (op->type) {
+        case INSERT_OP: raw_insert(buffer, op->position, op->newText); break;
+        case DELETE_OP: free(raw_delete(buffer, op->position)); break;
+        case UPDATE_OP: free(raw_update(buffer, op->position, op->newText)); break;
     }
-
     pushOperation(buffer->undoStack, op);
+    return op;
 }
 
 char* buffer_to_string(TextBuffer *buffer) {
     if (!buffer) return NULL;
     size_t total = 1;
-    LineNode *curr = buffer->head;
-    while (curr) {
-        total += strlen(curr->line) + 1; // +1 for '\n'
-        curr = curr->next;
-    }
+    for (LineNode *curr = buffer->head; curr; curr = curr->next)
+        total += strlen(curr->line) + 1; /* +1 for '\n' */
 
     char *result = (char*)malloc(total);
     if (!result) return NULL;
-    result[0] = '\0';
 
-    curr = buffer->head;
-    while (curr) {
-        strcat(result, curr->line);
-        strcat(result, "\n");
-        curr = curr->next;
+    char *out = result;
+    for (LineNode *curr = buffer->head; curr; curr = curr->next) {
+        size_t len = strlen(curr->line);
+        memcpy(out, curr->line, len);
+        out += len;
+        *out++ = '\n';
     }
+    *out = '\0';
     return result;
 }
 
 int valid_position(TextBuffer *buffer, int pos) {
     return buffer && pos >= 0 && pos <= buffer->line_count;
 }
-
 
 void clearBuffer(TextBuffer *buffer) {
     LineNode *curr = buffer->head;
@@ -209,9 +211,27 @@ void clearBuffer(TextBuffer *buffer) {
     }
     buffer->head = buffer->tail = NULL;
     buffer->line_count = 0;
+    clearStack(buffer->undoStack);
+    clearStack(buffer->redoStack);
+}
 
-    freeStack(buffer->undoStack);
-    freeStack(buffer->redoStack);
-    buffer->undoStack = createStack();
-    buffer->redoStack = createStack();
+void loadText(TextBuffer *buffer, const char *text) {
+    clearBuffer(buffer);
+    if (!text) return;
+    const char *start = text;
+    while (*start) {
+        const char *nl = strchr(start, '\n');
+        size_t len = nl ? (size_t)(nl - start) : strlen(start);
+        char *line = (char*)malloc(len + 1);
+        if (!line) {
+            fprintf(stderr, "Memory allocation failed\n");
+            exit(1);
+        }
+        memcpy(line, start, len);
+        line[len] = '\0';
+        raw_insert(buffer, buffer->line_count, line);
+        free(line);
+        if (!nl) break;
+        start = nl + 1;
+    }
 }

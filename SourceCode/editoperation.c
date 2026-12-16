@@ -31,13 +31,18 @@ int isStackEmpty(OperationStack *stack) {
     return (!stack || stack->top == NULL);
 }
 
-void freeStack(OperationStack *stack) {
+void clearStack(OperationStack *stack) {
     if (!stack) return;
     while (!isStackEmpty(stack)) {
         EditOperation *op = popOperation(stack);
-        if (op->oldText) free(op->oldText);
-        if (op->newText) free(op->newText);
+        free(op->oldText);
+        free(op->newText);
         free(op);
     }
+}
+
+void freeStack(OperationStack *stack) {
+    if (!stack) return;
+    clearStack(stack);
     free(stack);
 }

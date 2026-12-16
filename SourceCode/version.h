@@ -13,11 +13,14 @@ typedef struct VersionNode {
 
 typedef struct VersionTree {
     VersionNode *root;
+    VersionNode *current;   /* version the document was last snapshotted from / restored to */
     int next_id;
 } VersionTree;
 
 void vtree_init(VersionTree *vt);
-VersionNode* vtree_snapshot(VersionTree *vt, TextBuffer *tb, VersionNode *parent);
+/* Snapshot the buffer as a child of vt->current, so restoring an old version and
+ * snapshotting again creates a branch. */
+VersionNode* vtree_snapshot(VersionTree *vt, TextBuffer *tb);
 void vtree_free(VersionNode *node);
 void print_versions(VersionNode *node, int depth);
 VersionNode* vtree_find(VersionNode *node, int id);

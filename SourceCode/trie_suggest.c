@@ -159,8 +159,7 @@ Suggestion **get_autocomplete(const char *prefix, int k, int *out_count) {
         res[i] = col->arr[i];
     }
  
-    free(col->arr);
-    free(col);
+    collector_free(col);
     return res;
 }
 
@@ -253,8 +252,7 @@ Suggestion **get_autocorrect(const char *word, int max_dist, int k, int *out_cou
         for (int i = 0; i < col->size; ++i) res[i] = col->arr[i];
     }
 
-    free(col->arr);
-    free(col);
+    collector_free(col);
     return res;
 }
 

@@ -5,11 +5,14 @@
 
 void vtree_init(VersionTree *vt) {
     vt->root = NULL;
+    vt->current = NULL;
     vt->next_id = 1;
 }
 
-VersionNode* vtree_snapshot(VersionTree *vt, TextBuffer *tb, VersionNode *parent) {
+VersionNode* vtree_snapshot(VersionTree *vt, TextBuffer *tb) {
+    VersionNode *parent = vt->current;
     VersionNode *n = (VersionNode*)malloc(sizeof(VersionNode));
+    if (!n) return NULL;
     n->id = vt->next_id++;
     char *snap = buffer_to_string(tb); 
     n->snapshot = snap ? snap : strdup("");
@@ -17,19 +20,16 @@ VersionNode* vtree_snapshot(VersionTree *vt, TextBuffer *tb, VersionNode *parent
     n->first_child = NULL;
     n->next_sibling = NULL;
 
-    if (!vt->root) vt->root = n;
-    else if (parent) {
-        if (!parent->first_child) parent->first_child = n;
-        else {
-            VersionNode *s = parent->first_child;
-            while (s->next_sibling) s = s->next_sibling;
-            s->next_sibling = n;
-        }
+    if (!parent) {
+        vt->root = n;
+    } else if (!parent->first_child) {
+        parent->first_child = n;
     } else {
-        VersionNode *s = vt->root;
+        VersionNode *s = parent->first_child;
         while (s->next_sibling) s = s->next_sibling;
         s->next_sibling = n;
     }
+    vt->current = n;
     return n;
 }
 
@@ -60,9 +60,7 @@ VersionNode* vtree_find(VersionNode *node, int id) {
 int vtree_restore(VersionTree *vt, TextBuffer *tb, int id) {
     VersionNode *n = vtree_find(vt->root, id);
     if (!n) return -1;
-    clearBuffer(tb);
-    if (n->snapshot && n->snapshot[0] != '\0') {
-        insertLine(tb, 0, n->snapshot);
-    }
+    loadText(tb, n->snapshot);   /* restores every line, not one big line */
+    vt->current = n;
     return 0;
 }

@@ -25,6 +25,7 @@ OperationStack* createStack();
 void pushOperation(OperationStack *stack, EditOperation *op);
 EditOperation* popOperation(OperationStack *stack);
 int isStackEmpty(OperationStack *stack);
+void clearStack(OperationStack *stack);
 void freeStack(OperationStack *stack);
 
 #endif

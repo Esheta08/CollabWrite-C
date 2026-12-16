@@ -1,15 +1,27 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -pthread -Iinclude -g
+CC      = cc
+SRC     = SourceCode
+CFLAGS  = -Wall -Wextra -pthread -g -I$(SRC) -DDICT_FILE='"$(SRC)/words.txt"'
 
-SRCS = src/text_buffer.c src/editoperation.c src/version.c src/server.c src/client.c
+COMMON  = $(SRC)/text_buffer.c $(SRC)/editoperation.c $(SRC)/version.c \
+          $(SRC)/trie_suggest.c $(SRC)/network.c
+HEADERS = $(wildcard $(SRC)/*.h)
+
+.PHONY: all clean tsan asan
 
 all: server client
 
-server: src/text_buffer.c src/editoperation.c src/version.c src/server.c
-	$(CC) $(CFLAGS) src/text_buffer.c src/editoperation.c src/version.c src/server.c -o server
+server: $(COMMON) $(SRC)/server.c $(HEADERS)
+	$(CC) $(CFLAGS) $(COMMON) $(SRC)/server.c -o $@
 
-client: src/text_buffer.c src/editoperation.c src/version.c src/client.c
-	$(CC) $(CFLAGS) src/text_buffer.c src/editoperation.c src/version.c src/client.c -o client
+client: $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c $(HEADERS)
+	$(CC) $(CFLAGS) $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c -o $@
+
+# Debug builds: ThreadSanitizer (data races) and AddressSanitizer (memory bugs)
+tsan: CFLAGS += -fsanitize=thread
+tsan: clean all
+
+asan: CFLAGS += -fsanitize=address,undefined
+asan: clean all
 
 clean:
-	rm -f server client	
+	rm -rf server client *.dSYM

@@ -1,0 +1,10 @@
+# Build outputs
+/server
+/client
+/SourceCode/server
+/SourceCode/client
+*.o
+*.dSYM/
+
+# OS / editor
+.DS_Store
