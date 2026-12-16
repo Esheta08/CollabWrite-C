@@ -17,74 +17,78 @@
 #include "network.h"
 #include "editoperation.h"
 #include "trie_suggest.h"
+#include "storage.h"
 
 #ifndef DICT_FILE
 #define DICT_FILE "words.txt"
 #endif
 
+#ifndef DB_FILE
+#define DB_FILE "collabwrite.db"
+#endif
+
 /*
- * Locking rules
- *   buf_mutex     : the document, undo/redo history and version tree.
- *                   Edits are broadcast while it is held, so every client
- *                   receives edits in the same order the server applied them.
- *   clients_mutex : the client list. May be taken while holding buf_mutex,
- *                   never the other way round.
+ * Locking rules (always take locks in this order, never the reverse)
+ *   docs_mutex    : the list of open documents.
+ *   doc->lock     : one document's text, undo/redo history, versions and rev.
+ *                   Edits are saved and broadcast while it is held, so every
+ *                   client in the room sees edits in the order they were applied.
+ *   clients_mutex : the client list and each client's open document.
+ *   storage       : SQLite access has its own internal lock, taken last.
  *   dict_mutex    : the trie and the dictionary file. Never nested with the others.
  */
-static TextBuffer *g_buffer;
-static VersionTree g_vtree;
+static Document *g_docs = NULL;
+static pthread_mutex_t docs_mutex = PTHREAD_MUTEX_INITIALIZER;
 static const char *g_dict_path = DICT_FILE;
+static const char *g_db_path = DB_FILE;
 static volatile sig_atomic_t g_running = 1;
 
 Client *clients = NULL;
 static int client_count = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_mutex_t buf_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dict_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------- client list ---------- */
 
-int add_client(int sock) {
+Client *add_client(int sock, const char *addr) {
     pthread_mutex_lock(&clients_mutex);
     if (client_count >= MAX_CLIENTS) {
         pthread_mutex_unlock(&clients_mutex);
-        return -1;
+        return NULL;
     }
-    Client *c = (Client*)malloc(sizeof(Client));
+    Client *c = (Client*)calloc(1, sizeof(Client));
     if (!c) {
         pthread_mutex_unlock(&clients_mutex);
-        return -1;
+        return NULL;
     }
     c->sock = sock;
+    snprintf(c->addr, sizeof(c->addr), "%s", addr);
     c->next = clients;
     clients = c;
     client_count++;
     pthread_mutex_unlock(&clients_mutex);
-    return 0;
+    return c;
 }
 
-void remove_client(int sock) {
+void remove_client(Client *c) {
     pthread_mutex_lock(&clients_mutex);
-    Client **pc = &clients;
-    while (*pc) {
-        if ((*pc)->sock == sock) {
-            Client *tmp = *pc;
-            *pc = tmp->next;
-            free(tmp);
+    for (Client **pc = &clients; *pc; pc = &(*pc)->next) {
+        if (*pc == c) {
+            *pc = c->next;
             client_count--;
             break;
         }
-        pc = &(*pc)->next;
     }
     pthread_mutex_unlock(&clients_mutex);
+    free(c);
 }
 
-void broadcast(const char *msg) {
+void broadcast_doc(Document *d, const char *msg) {
     size_t len = strlen(msg);
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) {
         /* A failed send means that client went away; its own thread cleans it up. */
-        send_all(c->sock, msg, len);
+        if (c->doc == d) send_all(c->sock, msg, len);
     }
     pthread_mutex_unlock(&clients_mutex);
 }
@@ -101,13 +105,13 @@ static char *vformat(const char *fmt, va_list ap) {
     return s;
 }
 
-static void broadcastf(const char *fmt, ...) {
+static void broadcast_docf(Document *d, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *msg = vformat(fmt, ap);
     va_end(ap);
     if (msg) {
-        broadcast(msg);
+        broadcast_doc(d, msg);
         free(msg);
     }
 }
@@ -212,6 +216,97 @@ void handle_autocorrect_request(int client_sock, const char *word) {
     free_suggestions_array(s, n);
 }
 
+/* ---------- documents ---------- */
+
+enum { DOC_OPEN, DOC_CREATE, DOC_OPEN_OR_CREATE };
+
+static int valid_doc_name(const char *name) {
+    size_t n = strlen(name);
+    if (n == 0 || n > DOC_NAME_MAX) return 0;
+    for (const char *p = name; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return 0;
+    return 1;
+}
+
+/* Find an open document, or load (and with DOC_CREATE / DOC_OPEN_OR_CREATE,
+ * create) it from storage. On failure returns NULL and sets *err. */
+static Document *get_document(const char *name, int mode, const char **err) {
+    pthread_mutex_lock(&docs_mutex);
+    Document *d;
+    for (d = g_docs; d; d = d->next)
+        if (strcmp(d->name, name) == 0) break;
+    if (d) {
+        if (mode == DOC_CREATE) {
+            *err = "document already exists";
+            d = NULL;
+        }
+        pthread_mutex_unlock(&docs_mutex);
+        return d;
+    }
+
+    int id = storage_find_doc(name);
+    if (id > 0 && mode == DOC_CREATE) {
+        *err = "document already exists";
+    } else if (id == 0 && mode == DOC_OPEN) {
+        *err = "no such document (use NEW to create it)";
+    } else if (id < 0) {
+        *err = "storage error";
+    } else {
+        if (id == 0) id = storage_create_doc(name);
+        if (id <= 0) {
+            *err = (id == 0) ? "document already exists" : "storage error";
+        } else if ((d = calloc(1, sizeof(Document))) == NULL) {
+            *err = "out of memory";
+        } else {
+            d->id = id;
+            snprintf(d->name, sizeof(d->name), "%s", name);
+            d->buf = createBuffer();
+            vtree_init(&d->vtree);
+            pthread_mutex_init(&d->lock, NULL);
+            if (storage_load_doc(id, d->buf, &d->rev) < 0) {
+                freeBuffer(d->buf);
+                pthread_mutex_destroy(&d->lock);
+                free(d);
+                d = NULL;
+                *err = "storage error";
+            } else {
+                d->next = g_docs;
+                g_docs = d;
+                printf("[SERVER] Loaded document '%s' (%d lines, rev %ld)\n",
+                       d->name, d->buf->line_count, d->rev);
+                fflush(stdout);
+            }
+        }
+    }
+    pthread_mutex_unlock(&docs_mutex);
+    return d;
+}
+
+/* Move the client into document d and send it the full text. The text is
+ * captured and sent while d->lock is held, so the client then receives every
+ * later edit as an APPLY message exactly once: none missed, none doubled. */
+static void join_document(Client *c, Document *d) {
+    pthread_mutex_lock(&d->lock);
+    char *text = buffer_to_string(d->buf);
+    pthread_mutex_lock(&clients_mutex);
+    c->doc = d;
+    pthread_mutex_unlock(&clients_mutex);
+    replyf(c->sock, "OPENED %s rev %ld\nDOC %d\n%s",
+           d->name, d->rev, d->buf->line_count, text ? text : "");
+    pthread_mutex_unlock(&d->lock);
+    free(text);
+}
+
+/* Tell everyone in the room about a change, in the same format for edits,
+ * undos and redos. Caller holds d->lock. */
+static void announce(Document *d, int type, int pos, const char *new_text) {
+    switch (type) {
+        case INSERT_OP: broadcast_docf(d, "APPLY INS %d %s\n", pos, new_text); break;
+        case DELETE_OP: broadcast_docf(d, "APPLY DEL %d\n", pos); break;
+        case UPDATE_OP: broadcast_docf(d, "APPLY UPD %d %s\n", pos, new_text); break;
+    }
+}
+
 /* ---------- command parsing ---------- */
 
 /* If line starts with the command word cmd (followed by a space or end of line),
@@ -226,7 +321,7 @@ static char *match_cmd(char *line, const char *cmd) {
     return args;
 }
 
-/* Parse a non-negative line number at *p and advance *p past it (and any spaces). */
+/* Parse a non-negative number at *p and advance *p past it (and any spaces). */
 static int parse_pos(char **p, int *pos) {
     char *end;
     errno = 0;
@@ -238,116 +333,173 @@ static int parse_pos(char **p, int *pos) {
     return 0;
 }
 
-/* Tell every client what an undo/redo actually changed, in the same
- * APPLY INS/DEL/UPD format used for normal edits. */
-static void broadcast_history_change(const EditOperation *op, int is_undo) {
-    switch (op->type) {
-        case INSERT_OP:
-            if (is_undo) broadcastf("APPLY DEL %d\n", op->position);
-            else         broadcastf("APPLY INS %d %s\n", op->position, op->newText);
-            break;
-        case DELETE_OP:
-            if (is_undo) broadcastf("APPLY INS %d %s\n", op->position, op->oldText);
-            else         broadcastf("APPLY DEL %d\n", op->position);
-            break;
-        case UPDATE_OP:
-            broadcastf("APPLY UPD %d %s\n", op->position, is_undo ? op->oldText : op->newText);
-            break;
+/* INS / DEL / UPD. The edit is saved to SQLite first; only if that succeeds is
+ * it applied in memory and broadcast, so memory and disk never disagree. */
+static void edit_command(Client *c, int type, char *args, const char *usage) {
+    int pos;
+    if (parse_pos(&args, &pos) < 0) {
+        replyf(c->sock, "ERR usage: %s\n", usage);
+        return;
     }
+    Document *d = c->doc;
+    pthread_mutex_lock(&d->lock);
+    int limit = d->buf->line_count + (type == INSERT_OP ? 1 : 0);
+    if (pos >= limit) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c->sock, "ERR invalid position %d\n", pos);
+        return;
+    }
+    const char *old_text = (type == INSERT_OP) ? NULL : getLine(d->buf, pos);
+    const char *new_text = (type == DELETE_OP) ? NULL : args;
+
+    long rev = storage_record_edit(d->id, c->addr, "edit", type, pos, old_text, new_text);
+    if (rev < 0) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c->sock, "ERR could not save edit\n");
+        return;
+    }
+    d->rev = rev;
+    switch (type) {
+        case INSERT_OP: insertLine(d->buf, pos, args); break;
+        case DELETE_OP: deleteLine(d->buf, pos); break;
+        case UPDATE_OP: updateLine(d->buf, pos, args); break;
+    }
+    announce(d, type, pos, new_text);
+    pthread_mutex_unlock(&d->lock);
+
+    if (new_text) learn_words(new_text);
 }
 
-static void handle_command(char *line, int sock) {
+/* UNDO / REDO: work out the change it makes, save it, then apply it. */
+static void undo_redo_command(Client *c, int is_undo) {
+    Document *d = c->doc;
+    pthread_mutex_lock(&d->lock);
+    const EditOperation *op = is_undo ? peekUndo(d->buf) : peekRedo(d->buf);
+    if (!op) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c->sock, "ERR nothing to %s\n", is_undo ? "undo" : "redo");
+        return;
+    }
+
+    /* Redo repeats the operation; undo applies its inverse. */
+    int type = op->type;
+    const char *old_text = op->oldText, *new_text = op->newText;
+    if (is_undo) {
+        switch (op->type) {
+            case INSERT_OP: type = DELETE_OP; old_text = op->newText; new_text = NULL; break;
+            case DELETE_OP: type = INSERT_OP; old_text = NULL; new_text = op->oldText; break;
+            case UPDATE_OP: old_text = op->newText; new_text = op->oldText; break;
+        }
+    }
+
+    long rev = storage_record_edit(d->id, c->addr, is_undo ? "undo" : "redo",
+                                   type, op->position, old_text, new_text);
+    if (rev < 0) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c->sock, "ERR could not save %s\n", is_undo ? "undo" : "redo");
+        return;
+    }
+    d->rev = rev;
+    /* op only moves between the undo and redo stacks, so its text stays valid. */
+    if (is_undo) undo(d->buf);
+    else redo(d->buf);
+    announce(d, type, op->position, new_text);
+    pthread_mutex_unlock(&d->lock);
+}
+
+static void open_command(Client *c, const char *name, int mode) {
+    if (!valid_doc_name(name)) {
+        replyf(c->sock, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
+        return;
+    }
+    const char *err = "error";
+    Document *d = get_document(name, mode, &err);
+    if (!d) {
+        replyf(c->sock, "ERR %s\n", err);
+        return;
+    }
+    join_document(c, d);
+}
+
+static void reply_owned(int sock, char *text) {
+    if (!text) {
+        replyf(sock, "ERR storage error\n");
+        return;
+    }
+    send_all(sock, text, strlen(text));
+    free(text);
+}
+
+static void handle_command(Client *c, char *line) {
     size_t L = strlen(line);
     if (L && line[L - 1] == '\r') line[--L] = '\0';  /* tolerate CRLF (telnet, nc -C) */
     if (L == 0) return;
 
+    int sock = c->sock;
+    Document *d = c->doc;   /* only this client's own thread changes c->doc */
     char *args;
-    int pos;
 
-    if ((args = match_cmd(line, "INS"))) {
-        if (parse_pos(&args, &pos) < 0) { replyf(sock, "ERR usage: INS <pos> <text>\n"); return; }
-        pthread_mutex_lock(&buf_mutex);
-        if (!valid_position(g_buffer, pos)) {
-            pthread_mutex_unlock(&buf_mutex);
-            replyf(sock, "ERR invalid position %d\n", pos);
+    if ((args = match_cmd(line, "INS")))      edit_command(c, INSERT_OP, args, "INS <pos> <text>");
+    else if ((args = match_cmd(line, "DEL"))) edit_command(c, DELETE_OP, args, "DEL <pos>");
+    else if ((args = match_cmd(line, "UPD"))) edit_command(c, UPDATE_OP, args, "UPD <pos> <text>");
+    else if (strcmp(line, "UNDO") == 0)       undo_redo_command(c, 1);
+    else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
+    else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);
+    else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
+    else if (strcmp(line, "LIST") == 0)       reply_owned(sock, storage_list_docs());
+    else if ((args = match_cmd(line, "HISTORY"))) {
+        int n = 10;
+        if (*args && (parse_pos(&args, &n) < 0 || n < 1)) {
+            replyf(sock, "ERR usage: HISTORY [count]\n");
             return;
         }
-        insertLine(g_buffer, pos, args);
-        broadcastf("APPLY INS %d %s\n", pos, args);
-        pthread_mutex_unlock(&buf_mutex);
-        learn_words(args);
-    }
-    else if ((args = match_cmd(line, "DEL"))) {
-        if (parse_pos(&args, &pos) < 0) { replyf(sock, "ERR usage: DEL <pos>\n"); return; }
-        pthread_mutex_lock(&buf_mutex);
-        if (pos >= g_buffer->line_count) {
-            pthread_mutex_unlock(&buf_mutex);
-            replyf(sock, "ERR invalid position %d\n", pos);
-            return;
-        }
-        deleteLine(g_buffer, pos);
-        broadcastf("APPLY DEL %d\n", pos);
-        pthread_mutex_unlock(&buf_mutex);
-    }
-    else if ((args = match_cmd(line, "UPD"))) {
-        if (parse_pos(&args, &pos) < 0) { replyf(sock, "ERR usage: UPD <pos> <text>\n"); return; }
-        pthread_mutex_lock(&buf_mutex);
-        if (pos >= g_buffer->line_count) {
-            pthread_mutex_unlock(&buf_mutex);
-            replyf(sock, "ERR invalid position %d\n", pos);
-            return;
-        }
-        updateLine(g_buffer, pos, args);
-        broadcastf("APPLY UPD %d %s\n", pos, args);
-        pthread_mutex_unlock(&buf_mutex);
-        learn_words(args);
-    }
-    else if (strcmp(line, "UNDO") == 0 || strcmp(line, "REDO") == 0) {
-        int is_undo = (line[0] == 'U');
-        pthread_mutex_lock(&buf_mutex);
-        const EditOperation *op = is_undo ? undo(g_buffer) : redo(g_buffer);
-        if (op) broadcast_history_change(op, is_undo);
-        pthread_mutex_unlock(&buf_mutex);
-        if (!op) replyf(sock, "ERR nothing to %s\n", is_undo ? "undo" : "redo");
+        if (n > 100) n = 100;
+        reply_owned(sock, storage_history(d->id, n));
     }
     else if (strcmp(line, "SNAP") == 0) {
-        pthread_mutex_lock(&buf_mutex);
-        VersionNode *v = vtree_snapshot(&g_vtree, g_buffer);
-        if (v) broadcastf("SNAPSHOT v%d\n", v->id);
-        pthread_mutex_unlock(&buf_mutex);
+        pthread_mutex_lock(&d->lock);
+        VersionNode *v = vtree_snapshot(&d->vtree, d->buf);
+        if (v) broadcast_docf(d, "SNAPSHOT v%d\n", v->id);
+        pthread_mutex_unlock(&d->lock);
         if (!v) replyf(sock, "ERR snapshot failed\n");
     }
     else if (strcmp(line, "GET") == 0) {
-        pthread_mutex_lock(&buf_mutex);
-        char *doc = buffer_to_string(g_buffer);
-        int count = g_buffer->line_count;
-        pthread_mutex_unlock(&buf_mutex);
+        pthread_mutex_lock(&d->lock);
+        char *text = buffer_to_string(d->buf);
+        int count = d->buf->line_count;
+        pthread_mutex_unlock(&d->lock);
         replyf(sock, "DOC %d\n", count);
-        if (doc) send_all(sock, doc, strlen(doc));
-        free(doc);
+        if (text) send_all(sock, text, strlen(text));
+        free(text);
     }
     else if (strcmp(line, "PRINT") == 0) {
-        pthread_mutex_lock(&buf_mutex);
-        printBuffer(g_buffer);
-        pthread_mutex_unlock(&buf_mutex);
+        pthread_mutex_lock(&d->lock);
+        printf("[SERVER] Document '%s':\n", d->name);
+        printBuffer(d->buf);
+        pthread_mutex_unlock(&d->lock);
         fflush(stdout);
     }
-    else if ((args = match_cmd(line, "AUTOCOMPLETE"))) {
-        handle_autocomplete_request(sock, args);
-    }
-    else if ((args = match_cmd(line, "AUTOCORRECT"))) {
-        handle_autocorrect_request(sock, args);
-    }
-    else {
-        replyf(sock, "ERR unknown command\n");
-    }
+    else if ((args = match_cmd(line, "AUTOCOMPLETE"))) handle_autocomplete_request(sock, args);
+    else if ((args = match_cmd(line, "AUTOCORRECT")))  handle_autocorrect_request(sock, args);
+    else replyf(sock, "ERR unknown command\n");
 }
 
 /* ---------- connections ---------- */
 
 static void *client_thread(void *arg) {
-    int sock = *(int*)arg;
-    free(arg);
+    Client *c = (Client*)arg;
+    int sock = c->sock;
+
+    /* Everyone starts in the default document. */
+    const char *err = "error";
+    Document *d = get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, &err);
+    if (!d) {
+        replyf(sock, "ERR %s\n", err);
+        remove_client(c);
+        close(sock);
+        return NULL;
+    }
+    join_document(c, d);
 
     /* TCP is a byte stream: one recv() can hold half a command or several.
      * Accumulate bytes and only run complete '\n'-terminated lines. */
@@ -363,7 +515,7 @@ static void *client_thread(void *arg) {
         while ((nl = memchr(acc + start, '\n', len - start)) != NULL) {
             *nl = '\0';
             if (skipping) skipping = 0;
-            else handle_command(acc + start, sock);
+            else handle_command(c, acc + start);
             start = (size_t)(nl - acc) + 1;
         }
         memmove(acc, acc + start, len - start);
@@ -376,7 +528,7 @@ static void *client_thread(void *arg) {
         }
     }
 
-    remove_client(sock);
+    remove_client(c);
     close(sock);
     return NULL;
 }
@@ -386,8 +538,21 @@ static void on_signal(int sig) {
     g_running = 0;
 }
 
+static void usage(const char *prog) {
+    fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db]\n", prog);
+    exit(2);
+}
+
 int main(int argc, char **argv) {
-    if (argc >= 2) g_dict_path = argv[1];
+    int opt;
+    while ((opt = getopt(argc, argv, "w:d:h")) != -1) {
+        switch (opt) {
+            case 'w': g_dict_path = optarg; break;
+            case 'd': g_db_path = optarg; break;
+            default:  usage(argv[0]);
+        }
+    }
+    if (optind != argc) usage(argv[0]);
 
     /* Writing to a client that has disconnected raises SIGPIPE, which would
      * kill the whole server. Ignore it and handle the send() error instead. */
@@ -402,16 +567,26 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    g_buffer = createBuffer();
-    vtree_init(&g_vtree);
+    if (storage_open(g_db_path) < 0) {
+        fprintf(stderr, "[SERVER] Could not open database %s\n", g_db_path);
+        return 1;
+    }
+    printf("[SERVER] Using database %s\n", g_db_path);
+
+    const char *err = "error";
+    if (!get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, &err)) {
+        fprintf(stderr, "[SERVER] Could not load document '%s': %s\n", DEFAULT_DOC, err);
+        return 1;
+    }
+
     trie_init();
     load_dictionary(g_dict_path);
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); exit(1); }
 
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    int one = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -439,23 +614,25 @@ int main(int argc, char **argv) {
             if (errno != EINTR) perror("accept");
             continue;
         }
-        if (add_client(csock) < 0) {
+        char peer[64];
+        snprintf(peer, sizeof(peer), "%s:%d", inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
+
+        Client *c = add_client(csock, peer);
+        if (!c) {
             replyf(csock, "ERR server full\n");
             close(csock);
             continue;
         }
-        printf("[SERVER] Client connected: %s:%d\n", inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port));
+        printf("[SERVER] Client connected: %s\n", peer);
         fflush(stdout);
 
-        int *p = malloc(sizeof(int));
         pthread_t tid;
         pthread_sigmask(SIG_BLOCK, &block, &old);
-        int err = p ? (*p = csock, pthread_create(&tid, NULL, client_thread, p)) : ENOMEM;
+        int rc = pthread_create(&tid, NULL, client_thread, c);
         pthread_sigmask(SIG_SETMASK, &old, NULL);
-        if (err) {
-            fprintf(stderr, "[SERVER] Could not start client thread: %s\n", strerror(err));
-            free(p);
-            remove_client(csock);
+        if (rc) {
+            fprintf(stderr, "[SERVER] Could not start client thread: %s\n", strerror(rc));
+            remove_client(c);
             close(csock);
             continue;
         }
@@ -465,13 +642,15 @@ int main(int argc, char **argv) {
     printf("\n[SERVER] Shutting down.\n");
     close(server_fd);
 
-    /* Wake every client thread so their connections close. New words were already
-     * appended to the dictionary as they arrived, so nothing else needs saving.
-     * The buffer is not freed here because detached client threads may still be
-     * finishing; the OS reclaims it on exit. */
+    /* Wake every client thread so their connections close. */
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) shutdown(c->sock, SHUT_RDWR);
     pthread_mutex_unlock(&clients_mutex);
 
+    /* Every edit was committed as it happened; closing just checkpoints the
+     * write-ahead log. A client thread still mid-command gets a storage error.
+     * Documents are not freed because detached threads may still be finishing;
+     * the OS reclaims them on exit. */
+    storage_close();
     return 0;
 }

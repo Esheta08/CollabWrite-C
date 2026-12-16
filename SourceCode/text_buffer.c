@@ -177,6 +177,23 @@ const EditOperation* redo(TextBuffer *buffer) {
     return op;
 }
 
+const EditOperation* peekUndo(TextBuffer *buffer) {
+    return buffer->undoStack->top;
+}
+
+const EditOperation* peekRedo(TextBuffer *buffer) {
+    return buffer->redoStack->top;
+}
+
+const char* getLine(TextBuffer *buffer, int position) {
+    if (position < 0 || position >= buffer->line_count) return NULL;
+    return node_at(buffer, position)->line;
+}
+
+void appendLineNoHistory(TextBuffer *buffer, const char *text) {
+    raw_insert(buffer, buffer->line_count, text);
+}
+
 char* buffer_to_string(TextBuffer *buffer) {
     if (!buffer) return NULL;
     size_t total = 1;

@@ -21,6 +21,7 @@ static int use_local_suggestions = 1;
 /* Commands the server understands. Anything else is not sent. */
 static const char *SERVER_COMMANDS[] = {
     "INS", "DEL", "UPD", "UNDO", "REDO", "SNAP", "GET", "PRINT",
+    "NEW", "OPEN", "LIST", "HISTORY",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
 };
 
@@ -143,6 +144,10 @@ int main(int argc, char **argv) {
     printf("  DEL <pos>             delete line at pos\n");
     printf("  UPD <pos> <text>      replace line at pos\n");
     printf("  UNDO / REDO / SNAP / GET / PRINT\n");
+    printf("  NEW <name>            create a document and switch to it\n");
+    printf("  OPEN <name>           switch to an existing document\n");
+    printf("  LIST                  list all documents\n");
+    printf("  HISTORY [n]           last n changes to this document (default 10)\n");
     printf("  AUTOCOMPLETE <prefix> / AUTOCORRECT <word>   (ask the server)\n");
     printf("  COR <word>            autocorrect using the local dictionary\n");
     printf("  QUIT\n");

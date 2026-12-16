@@ -1,5 +1,6 @@
 CC      = cc
 SRC     = SourceCode
+LDLIBS  = -lsqlite3
 CFLAGS  = -Wall -Wextra -pthread -g -I$(SRC) -DDICT_FILE='"$(SRC)/words.txt"'
 
 COMMON  = $(SRC)/text_buffer.c $(SRC)/editoperation.c $(SRC)/version.c \
@@ -10,8 +11,8 @@ HEADERS = $(wildcard $(SRC)/*.h)
 
 all: server client
 
-server: $(COMMON) $(SRC)/server.c $(HEADERS)
-	$(CC) $(CFLAGS) $(COMMON) $(SRC)/server.c -o $@
+server: $(COMMON) $(SRC)/storage.c $(SRC)/server.c $(HEADERS)
+	$(CC) $(CFLAGS) $(COMMON) $(SRC)/storage.c $(SRC)/server.c -o $@ $(LDLIBS)
 
 client: $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c $(HEADERS)
 	$(CC) $(CFLAGS) $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c -o $@

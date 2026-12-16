@@ -29,6 +29,14 @@ void freeBuffer(TextBuffer *buffer);
  * valid until the next edit), or NULL if there was nothing to undo/redo. */
 const EditOperation* undo(TextBuffer *buffer);
 const EditOperation* redo(TextBuffer *buffer);
+/* The operation the next undo/redo would apply, without applying it (NULL if none). */
+const EditOperation* peekUndo(TextBuffer *buffer);
+const EditOperation* peekRedo(TextBuffer *buffer);
+
+/* Text of the line at position, or NULL if out of range. */
+const char* getLine(TextBuffer *buffer, int position);
+/* Append a line without recording undo history (used when loading a document). */
+void appendLineNoHistory(TextBuffer *buffer, const char *text);
 
 
 char* buffer_to_string(TextBuffer *buffer);
