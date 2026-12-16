@@ -41,6 +41,12 @@ static int is_word(const char *line, const char *word) {
 }
 
 static int is_server_command(const char *line) {
+    /* "@<rev> INS|DEL|UPD ...": an edit based on an older revision. */
+    if (line[0] == '@') {
+        const char *rest = line + first_word_len(line);
+        while (isspace((unsigned char)*rest)) rest++;
+        return is_word(rest, "INS") || is_word(rest, "DEL") || is_word(rest, "UPD");
+    }
     for (int i = 0; SERVER_COMMANDS[i]; i++)
         if (is_word(line, SERVER_COMMANDS[i])) return 1;
     return 0;
@@ -147,6 +153,8 @@ int main(int argc, char **argv) {
     printf("  INS <pos> <text>      insert line at pos (0-based)\n");
     printf("  DEL <pos>             delete line at pos\n");
     printf("  UPD <pos> <text>      replace line at pos\n");
+    printf("  @<rev> INS|DEL|UPD .. edit with pos as it was at revision rev; the server\n");
+    printf("                        adjusts it for changes made since (see APPLY <rev>)\n");
     printf("  UNDO / REDO / GET / PRINT\n");
     printf("  NEW <name>            create a document and switch to it\n");
     printf("  OPEN <name>           switch to an existing document\n");

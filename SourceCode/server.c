@@ -14,6 +14,7 @@
 #include "server.h"
 #include "text_buffer.h"
 #include "diff.h"
+#include "ot.h"
 #include "network.h"
 #include "editoperation.h"
 #include "trie_suggest.h"
@@ -30,7 +31,7 @@
 /*
  * Locking rules (always take locks in this order, never the reverse)
  *   docs_mutex    : the list of open documents.
- *   doc->lock     : one document's text, undo/redo history and rev.
+ *   doc->lock     : one document's text, undo/redo history, rev and recent changes.
  *                   Edits are saved and broadcast while it is held, so every
  *                   client in the room sees edits in the order they were applied.
  *   clients_mutex : the client list and each client's name, open document and cursor.
@@ -269,7 +270,10 @@ static Document *get_document(const char *name, int mode, const char **err) {
         if (id == 0) id = storage_create_doc(name);
         if (id <= 0) {
             *err = (id == 0) ? "document already exists" : "storage error";
-        } else if ((d = calloc(1, sizeof(Document))) == NULL) {
+        } else if ((d = calloc(1, sizeof(Document))) == NULL ||
+                   (d->recent = calloc(OT_WINDOW, sizeof(OpRecord))) == NULL) {
+            free(d);
+            d = NULL;
             *err = "out of memory";
         } else {
             d->id = id;
@@ -279,10 +283,12 @@ static Document *get_document(const char *name, int mode, const char **err) {
             if (storage_load_doc(id, d->buf, &d->rev) < 0) {
                 freeBuffer(d->buf);
                 pthread_mutex_destroy(&d->lock);
+                free(d->recent);
                 free(d);
                 d = NULL;
                 *err = "storage error";
             } else {
+                d->load_rev = d->rev;
                 d->next = g_docs;
                 g_docs = d;
                 printf("[SERVER] Loaded document '%s' (%d lines, rev %ld)\n",
@@ -306,8 +312,8 @@ static void join_document(Client *c, Document *d) {
     c->doc = d;
     c->cursor = 0;
     pthread_mutex_unlock(&clients_mutex);
-    replyf(c->sock, "OPENED %s rev %ld\nDOC %d\n%s",
-           d->name, d->rev, d->buf->line_count, text ? text : "");
+    replyf(c->sock, "OPENED %s rev %ld\nDOC %d rev %ld\n%s",
+           d->name, d->rev, d->buf->line_count, d->rev, text ? text : "");
     if (old != d) broadcast_docf(d, c, "JOIN %s\n", c->user);
     pthread_mutex_unlock(&d->lock);
     free(text);
@@ -333,12 +339,18 @@ static void move_cursors(Document *d, Client *editor, int type, int pos) {
 
 /* Tell everyone in the room about a change, in the same format for edits,
  * undos and redos. Caller holds d->lock. */
-static void announce(Document *d, Client *by, int type, int pos, const char *new_text) {
+/* Tell the room about the change that produced revision rev, and remember it
+ * so later edits based on older revisions can be adjusted. Caller holds d->lock. */
+static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text) {
     switch (type) {
-        case INSERT_OP: broadcast_docf(d, NULL, "APPLY %s INS %d %s\n", by->user, pos, new_text); break;
-        case DELETE_OP: broadcast_docf(d, NULL, "APPLY %s DEL %d\n", by->user, pos); break;
-        case UPDATE_OP: broadcast_docf(d, NULL, "APPLY %s UPD %d %s\n", by->user, pos, new_text); break;
+        case INSERT_OP: broadcast_docf(d, NULL, "APPLY %ld %s INS %d %s\n", rev, by->user, pos, new_text); break;
+        case DELETE_OP: broadcast_docf(d, NULL, "APPLY %ld %s DEL %d\n", rev, by->user, pos); break;
+        case UPDATE_OP: broadcast_docf(d, NULL, "APPLY %ld %s UPD %d %s\n", rev, by->user, pos, new_text); break;
     }
+    OpRecord *r = &d->recent[rev % OT_WINDOW];
+    r->type = type;
+    r->pos = pos;
+    snprintf(r->user, sizeof(r->user), "%s", by->user);
     move_cursors(d, by, type, pos);
 }
 
@@ -370,7 +382,14 @@ static int parse_pos(char **p, int *pos) {
 
 /* INS / DEL / UPD. The edit is saved to SQLite first; only if that succeeds is
  * it applied in memory and broadcast, so memory and disk never disagree. */
-static void edit_command(Client *c, int type, char *args, const char *usage) {
+static const char *op_name(int type) {
+    return type == INSERT_OP ? "INS" : type == DELETE_OP ? "DEL" : "UPD";
+}
+
+/* base_rev is the revision the client's position refers to, or -1 to mean
+ * "the current text". If other changes happened after base_rev, the position
+ * is adjusted for each of them in order (see ot.h). */
+static void edit_command(Client *c, int type, char *args, const char *usage, long base_rev) {
     int pos;
     if (parse_pos(&args, &pos) < 0) {
         replyf(c->sock, "ERR usage: %s\n", usage);
@@ -378,6 +397,40 @@ static void edit_command(Client *c, int type, char *args, const char *usage) {
     }
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
+
+    int orig_pos = pos;
+    char overwrote[USER_NAME_MAX + 1] = "";
+    long overwrote_rev = 0;
+    if (base_rev >= 0) {
+        long oldest = d->load_rev > d->rev - OT_WINDOW ? d->load_rev : d->rev - OT_WINDOW;
+        if (base_rev > d->rev || base_rev < oldest) {
+            long cur = d->rev;
+            pthread_mutex_unlock(&d->lock);
+            if (base_rev > cur)
+                replyf(c->sock, "ERR revision %ld is newer than the document (rev %ld)\n", base_rev, cur);
+            else
+                replyf(c->sock, "ERR revision %ld is too old (oldest usable is %ld); send GET to resync\n",
+                       base_rev, oldest);
+            return;
+        }
+        for (long r = base_rev + 1; r <= d->rev; r++) {
+            const OpRecord *done = &d->recent[r % OT_WINDOW];
+            int res = ot_transform(type, &pos, done->type, done->pos);
+            if (res == OT_DROP) {
+                char who[USER_NAME_MAX + 1];
+                snprintf(who, sizeof(who), "%s", done->user);
+                pthread_mutex_unlock(&d->lock);
+                replyf(c->sock, "CONFLICT dropped %s %d @%ld: that line was deleted by %s at rev %ld\n",
+                       op_name(type), orig_pos, base_rev, who, r);
+                return;
+            }
+            if (res == OT_OVERWRITE) {
+                snprintf(overwrote, sizeof(overwrote), "%s", done->user);
+                overwrote_rev = r;
+            }
+        }
+    }
+
     int limit = d->buf->line_count + (type == INSERT_OP ? 1 : 0);
     if (pos >= limit) {
         pthread_mutex_unlock(&d->lock);
@@ -399,9 +452,12 @@ static void edit_command(Client *c, int type, char *args, const char *usage) {
         case DELETE_OP: deleteLine(d->buf, pos); break;
         case UPDATE_OP: updateLine(d->buf, pos, args); break;
     }
-    announce(d, c, type, pos, new_text);
+    announce(d, c, rev, type, pos, new_text);
     pthread_mutex_unlock(&d->lock);
 
+    if (overwrote[0])
+        replyf(c->sock, "CONFLICT overwrote line %d @%ld: it was also changed by %s at rev %ld\n",
+               pos, base_rev, overwrote, overwrote_rev);
     if (new_text) learn_words(new_text);
 }
 
@@ -438,7 +494,7 @@ static void undo_redo_command(Client *c, int is_undo) {
     /* op only moves between the undo and redo stacks, so its text stays valid. */
     if (is_undo) undo(d->buf);
     else redo(d->buf);
-    announce(d, c, type, op->position, new_text);
+    announce(d, c, rev, type, op->position, new_text);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -662,10 +718,11 @@ static void restore_command(Client *c, char *args) {
     }
 
     if (ok) {
+        /* storage_restore numbered the edits d->rev + 1, d->rev + 2, ... */
         for (int i = 0; i < n_edits; i++) {
             if (edits[i].type == DELETE_OP) deleteLine(d->buf, edits[i].pos);
             else insertLine(d->buf, edits[i].pos, edits[i].new_text);
-            announce(d, c, edits[i].type, edits[i].pos, edits[i].new_text);
+            announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].new_text);
         }
         if (n_edits > 0) clearHistory(d->buf);
         d->rev = new_rev;
@@ -705,9 +762,23 @@ static void handle_command(Client *c, char *line) {
     Document *d = c->doc;   /* only this client's own thread changes c->doc */
     char *args;
 
-    if ((args = match_cmd(line, "INS")))      edit_command(c, INSERT_OP, args, "INS <pos> <text>");
-    else if ((args = match_cmd(line, "DEL"))) edit_command(c, DELETE_OP, args, "DEL <pos>");
-    else if ((args = match_cmd(line, "UPD"))) edit_command(c, UPDATE_OP, args, "UPD <pos> <text>");
+    /* "@<rev> INS|DEL|UPD ...": an edit whose position refers to revision <rev>. */
+    long base_rev = -1;
+    if (line[0] == '@') {
+        char *p = line + 1;
+        int r;
+        if (!isdigit((unsigned char)*p) || parse_pos(&p, &r) < 0 || p[-1] != ' ' ||
+            !(match_cmd(p, "INS") || match_cmd(p, "DEL") || match_cmd(p, "UPD"))) {
+            replyf(sock, "ERR usage: @<rev> INS|DEL|UPD ...\n");
+            return;
+        }
+        base_rev = r;
+        line = p;
+    }
+
+    if ((args = match_cmd(line, "INS")))      edit_command(c, INSERT_OP, args, "INS <pos> <text>", base_rev);
+    else if ((args = match_cmd(line, "DEL"))) edit_command(c, DELETE_OP, args, "DEL <pos>", base_rev);
+    else if ((args = match_cmd(line, "UPD"))) edit_command(c, UPDATE_OP, args, "UPD <pos> <text>", base_rev);
     else if (strcmp(line, "UNDO") == 0)       undo_redo_command(c, 1);
     else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);
@@ -731,12 +802,12 @@ static void handle_command(Client *c, char *line) {
     else if ((args = match_cmd(line, "DIFF")))    diff_command(c, args);
     else if ((args = match_cmd(line, "RESTORE"))) restore_command(c, args);
     else if (strcmp(line, "GET") == 0) {
+        /* One reply, sent while holding the lock: the text and its revision
+         * match, and no APPLY can arrive in the middle of it or before it. */
         pthread_mutex_lock(&d->lock);
         char *text = buffer_to_string(d->buf);
-        int count = d->buf->line_count;
+        replyf(sock, "DOC %d rev %ld\n%s", d->buf->line_count, d->rev, text ? text : "");
         pthread_mutex_unlock(&d->lock);
-        replyf(sock, "DOC %d\n", count);
-        if (text) send_all(sock, text, strlen(text));
         free(text);
     }
     else if (strcmp(line, "PRINT") == 0) {

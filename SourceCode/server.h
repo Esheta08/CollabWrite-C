@@ -9,6 +9,16 @@
 
 #define DOC_NAME_MAX 64
 #define USER_NAME_MAX 32
+
+/* How many recent changes each document remembers for adjusting edits made
+ * against an older revision (see ot.h). Older revisions must resync with GET. */
+#define OT_WINDOW 1024
+
+typedef struct {
+    int type;                       /* INSERT_OP, DELETE_OP or UPDATE_OP */
+    int pos;
+    char user[USER_NAME_MAX + 1];
+} OpRecord;
 #define DEFAULT_DOC "default"
 
 /* An open document: its in-memory copy plus everything that belongs to it. */
@@ -17,7 +27,9 @@ typedef struct Document {
     char name[DOC_NAME_MAX + 1];
     TextBuffer *buf;
     long rev;                       /* revision number, +1 per change */
-    pthread_mutex_t lock;           /* guards buf and rev */
+    long load_rev;                  /* rev when loaded; changes before it are not in recent */
+    OpRecord *recent;               /* the change that made revision r is at recent[r % OT_WINDOW] */
+    pthread_mutex_t lock;           /* guards buf, rev and recent */
     struct Document *next;
 } Document;
 

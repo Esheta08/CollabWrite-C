@@ -5,7 +5,8 @@ Unlike existing large-scale solutions such as Google Docs, this project focuses 
 core mechanisms—text editing structures, networking, and synchronisation—completely in C for
 educational and experimental use. The editor uses efficient data structures (linked lists, stacks, buffers, tries)
 to handle text modifications, provides undo/redo capabilities, and keeps every client consistent by having the
-server apply all edits in a single order under a lock (Operational Transformation is planned). By integrating socket
+server apply all edits in a single order under a lock, adjusting edits made against an older
+revision with a simplified Operational Transformation (OT). By integrating socket
 programming, POSIX threads, and synchronisation primitives, the system supports multiple users
 editing simultaneously while preserving correctness. The project blends theoretical data structure
 concepts with practical system-level programming to create a functional collaborative tool that
@@ -73,6 +74,33 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
 Tables: `documents` (name, revision), `lines` (current text, one row per line) and
 `operations` (the change log). You can inspect them with `sqlite3 collabwrite.db`.
 
+## Revisions and conflicting edits
+
+Every change to a document gets the next revision number. The server sends it in every
+`APPLY <rev> ...` message, and in `OPENED` and `DOC` replies.
+
+A plain `INS`, `DEL` or `UPD` uses positions in the server's *current* text. A client that edits
+its own copy while changes are still arriving should instead say which revision its position refers
+to: `@<rev> INS <pos> <text>` (also `@<rev> DEL <pos>` and `@<rev> UPD <pos> <text>`).
+The server then adjusts the position for every change made after that revision, in order
+(simplified Operational Transformation; the rules are in `SourceCode/ot.h`):
+
+- a line inserted at or above your position moves you down one line;
+- a line deleted above your position moves you up one line;
+- if the line you meant to delete or update was deleted, your edit is dropped and you get
+  `CONFLICT dropped ...` (the other user's delete already reached you as an `APPLY`);
+- if you and someone else both updated the same line, yours is applied last and you get
+  `CONFLICT overwrote ...`.
+
+Example: Alice and Bob both have revision 7 with three lines. Bob deletes line 0 (revision 8).
+Alice, not having seen that yet, sends `@7 UPD 2 hello`. The server turns it into `UPD 1 hello`,
+which is still the line Alice meant.
+
+The server remembers the last 1024 changes of each document (and only changes since it started);
+an older revision gets `ERR ... too old; send GET to resync`. To keep this correct, a client should
+have at most one `@rev` edit waiting at a time: send the next one after the `APPLY` for the
+previous one has come back, using the newest revision it has seen.
+
 ## Protocol
 
 Each command is one line of text ending in `\n`. Positions are 0-based line numbers.
@@ -80,10 +108,11 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 
 | Client sends | Server reply |
 |---|---|
-| `INS <pos> <text>` | `APPLY <user> INS <pos> <text>` to clients in the same document |
-| `DEL <pos>` | `APPLY <user> DEL <pos>` to clients in the same document |
-| `UPD <pos> <text>` | `APPLY <user> UPD <pos> <text>` to clients in the same document |
-| `UNDO` / `REDO` | the resulting change as `APPLY <user> INS/DEL/UPD ...` to clients in the same document |
+| `INS <pos> <text>` | `APPLY <rev> <user> INS <pos> <text>` to clients in the same document |
+| `DEL <pos>` | `APPLY <rev> <user> DEL <pos>` to clients in the same document |
+| `UPD <pos> <text>` | `APPLY <rev> <user> UPD <pos> <text>` to clients in the same document |
+| `@<rev> INS/DEL/UPD ...` | as above, with the position adjusted for changes since `<rev>`; may also send `CONFLICT ...` to the sender |
+| `UNDO` / `REDO` | the resulting change as `APPLY <rev> <user> INS/DEL/UPD ...` to clients in the same document |
 | `SNAP [label]` | `SNAPSHOT <user> v<id> [label]` to clients in the same document |
 | `VERSIONS` | `VERSIONS <count>` then the version tree, one version per line |
 | `DIFF <a> [b]` | `DIFF v<a> <v<b> or current> +<added> -<removed>` then `- <line> <text>` / `+ <line> <text>` |
@@ -96,7 +125,7 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
 | `CURSOR <line>` | others in the document get `CURSOR <user> <line>` |
 | `BLAME` | `BLAME <count>` then `<line> <author> <date> <time> \| <text>` for every line |
-| `GET` | `DOC <line count>` followed by the document |
+| `GET` | `DOC <line count> rev <rev>` followed by the document |
 | `PRINT` | prints the document on the server console |
 | `AUTOCOMPLETE <prefix>` | `SUGGEST w1,w2,...` (up to 5) |
 | `AUTOCORRECT <word>` | `CORRECT w1,w2,...` (up to 3) |
@@ -111,8 +140,8 @@ Text that is not a command is not sent; the client shows completions for its las
 
 ## Current limitations
 
-- Edits are whole lines, and conflicting edits are not transformed: if two users edit based on
-  an old view of the document, the second edit applies to the line that is now at that position.
+- Edits are whole lines. Two users updating the same line is resolved by keeping the later update,
+  not by merging the text within the line.
 - Undo/redo history is shared by all users.
 - Undo/redo history is kept in memory and is lost on restart (the text, versions and the
   `HISTORY` log are saved).

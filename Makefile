@@ -3,7 +3,7 @@ SRC     = SourceCode
 LDLIBS  = -lsqlite3
 CFLAGS  = -Wall -Wextra -pthread -g -I$(SRC) -DDICT_FILE='"$(SRC)/words.txt"'
 
-COMMON  = $(SRC)/text_buffer.c $(SRC)/editoperation.c $(SRC)/diff.c \
+COMMON  = $(SRC)/text_buffer.c $(SRC)/editoperation.c $(SRC)/diff.c $(SRC)/ot.c \
           $(SRC)/trie_suggest.c $(SRC)/network.c
 HEADERS = $(wildcard $(SRC)/*.h)
 
