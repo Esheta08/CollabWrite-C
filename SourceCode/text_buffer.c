@@ -232,6 +232,11 @@ void clearBuffer(TextBuffer *buffer) {
     clearStack(buffer->redoStack);
 }
 
+void clearHistory(TextBuffer *buffer) {
+    clearStack(buffer->undoStack);
+    clearStack(buffer->redoStack);
+}
+
 void loadText(TextBuffer *buffer, const char *text) {
     clearBuffer(buffer);
     if (!text) return;

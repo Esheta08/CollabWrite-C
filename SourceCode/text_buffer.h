@@ -42,6 +42,8 @@ void appendLineNoHistory(TextBuffer *buffer, const char *text);
 char* buffer_to_string(TextBuffer *buffer);
 int valid_position(TextBuffer *buffer, int pos);
 void clearBuffer(TextBuffer *buffer);
+/* Forget all undo/redo history, keeping the text. */
+void clearHistory(TextBuffer *buffer);
 /* Replace the whole buffer with text (split on '\n') and reset undo/redo history. */
 void loadText(TextBuffer *buffer, const char *text);
 

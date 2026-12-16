@@ -58,6 +58,18 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
   `WHO` lists everyone in the document with their cursor.
 - `BLAME` shows who last changed each line and when.
 
+## Versions
+
+- `SNAP [label]` saves the current text as a version (`v1`, `v2`, ... per document), stored in the database.
+- Versions form a tree. Each new version is a child of the document's *current* version: the one
+  last saved or restored. Restoring an old version and saving again starts a new branch.
+  `VERSIONS` prints the tree, children indented under their parent.
+- `DIFF <a> [b]` compares two versions, or a version with the current text. It uses the longest
+  common subsequence of lines, like the Unix `diff` tool.
+- `RESTORE <v>` changes the text back to version v. The text being replaced is saved as a new version
+  first, so nothing is lost; restore that version to go back. Clients see the change as ordinary
+  `APPLY` messages. Undo/redo history is cleared by a restore.
+
 Tables: `documents` (name, revision), `lines` (current text, one row per line) and
 `operations` (the change log). You can inspect them with `sqlite3 collabwrite.db`.
 
@@ -72,7 +84,10 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `DEL <pos>` | `APPLY <user> DEL <pos>` to clients in the same document |
 | `UPD <pos> <text>` | `APPLY <user> UPD <pos> <text>` to clients in the same document |
 | `UNDO` / `REDO` | the resulting change as `APPLY <user> INS/DEL/UPD ...` to clients in the same document |
-| `SNAP` | `SNAPSHOT v<id>` to clients in the same document |
+| `SNAP [label]` | `SNAPSHOT <user> v<id> [label]` to clients in the same document |
+| `VERSIONS` | `VERSIONS <count>` then the version tree, one version per line |
+| `DIFF <a> [b]` | `DIFF v<a> <v<b> or current> +<added> -<removed>` then `- <line> <text>` / `+ <line> <text>` |
+| `RESTORE <v>` | `APPLY` messages for each changed line, then `RESTORED <user> v<v> rev <n> (...)` |
 | `NEW <name>` | creates the document, then `OPENED <name> rev <n>` and its text (as for `GET`) |
 | `OPEN <name>` | `OPENED <name> rev <n>` and the document's text |
 | `LIST` | `DOCS <count>` then one `<name> <lines> lines, rev <rev>` per document |
@@ -99,8 +114,10 @@ Text that is not a command is not sent; the client shows completions for its las
 - Edits are whole lines, and conflicting edits are not transformed: if two users edit based on
   an old view of the document, the second edit applies to the line that is now at that position.
 - Undo/redo history is shared by all users.
-- Undo/redo history and `SNAP` versions are kept in memory and are lost on restart
-  (the text itself and the `HISTORY` log are saved).
+- Undo/redo history is kept in memory and is lost on restart (the text, versions and the
+  `HISTORY` log are saved).
+- `DIFF` refuses very large changes (over about 4 million line pairs after skipping the common
+  beginning and end); `RESTORE` then replaces every line instead.
 - There are no passwords: anyone can log in as any name that is not currently connected.
 - Lines written before user names existed have no author in `BLAME` (shown as `-`).
 

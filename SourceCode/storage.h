@@ -34,7 +34,7 @@ int storage_load_doc(int doc_id, TextBuffer *tb, long *rev);
  * or -1 on error (in which case nothing was changed).
  *   type     : INSERT_OP, DELETE_OP or UPDATE_OP (see editoperation.h)
  *   user     : who made the edit; also stored as the line's author
- *   source   : "edit", "undo" or "redo"
+ *   source   : "edit", "undo", "redo" (or "restore", via storage_restore)
  *   old_text : the line's text before the edit (NULL for an insert)
  *   new_text : the line's text after the edit  (NULL for a delete)
  */
@@ -51,5 +51,43 @@ char *storage_history(int doc_id, int limit);
 /* "BLAME <n>\n" then "<line> <author> <date> <time> | <text>\n" for every line:
  * who last wrote each line and when. Caller frees. */
 char *storage_blame(int doc_id);
+
+/* ---- versions ----
+ * Versions are full copies of a document's text, arranged as a tree: each new
+ * version's parent is the document's "current" version, the one last saved or
+ * restored. Restoring an old version and saving again therefore starts a branch. */
+
+/* Save content as a new version. Returns its id (1, 2, ... per document), or -1. */
+int storage_snapshot(int doc_id, const char *user, const char *label,
+                     const char *content, long rev);
+
+/* Fetch a version's text into *content (caller frees).
+ * Returns 1 if found, 0 if there is no such version, -1 on error. */
+int storage_get_version(int doc_id, int vid, char **content);
+
+/* "VERSIONS <n>\n" then the version tree, children indented under their parent.
+ * Caller frees. NULL on error. */
+char *storage_versions(int doc_id);
+
+typedef struct {
+    int type;                 /* INSERT_OP or DELETE_OP (UPDATE_OP also works) */
+    int pos;
+    const char *old_text;
+    const char *new_text;
+} StorageEdit;
+
+/*
+ * Restore a version, all in one transaction:
+ *   1. if there are edits, save current_content as a new version first (so the
+ *      text being replaced can be restored later); its id goes in *saved_vid,
+ *   2. apply the edits in order, logged with source "restore",
+ *   3. make target_vid the current version.
+ * On success returns 0 and the final revision in *new_rev. On failure nothing
+ * changes and -1 is returned.
+ */
+int storage_restore(int doc_id, const char *user, int target_vid,
+                    const char *current_content, long rev,
+                    const StorageEdit *edits, int n_edits,
+                    int *saved_vid, long *new_rev);
 
 #endif

@@ -24,6 +24,7 @@ static int use_local_suggestions = 1;
 static const char *SERVER_COMMANDS[] = {
     "INS", "DEL", "UPD", "UNDO", "REDO", "SNAP", "GET", "PRINT",
     "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "WHO", "CURSOR", "BLAME",
+    "VERSIONS", "DIFF", "RESTORE",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
 };
 
@@ -146,7 +147,7 @@ int main(int argc, char **argv) {
     printf("  INS <pos> <text>      insert line at pos (0-based)\n");
     printf("  DEL <pos>             delete line at pos\n");
     printf("  UPD <pos> <text>      replace line at pos\n");
-    printf("  UNDO / REDO / SNAP / GET / PRINT\n");
+    printf("  UNDO / REDO / GET / PRINT\n");
     printf("  NEW <name>            create a document and switch to it\n");
     printf("  OPEN <name>           switch to an existing document\n");
     printf("  LIST                  list all documents\n");
@@ -155,6 +156,10 @@ int main(int argc, char **argv) {
     printf("  WHO                   who is in this document and which line they are on\n");
     printf("  CURSOR <line>         tell others which line you are on\n");
     printf("  BLAME                 who last changed each line, and when\n");
+    printf("  SNAP [label]          save the current text as a version\n");
+    printf("  VERSIONS              show the version tree\n");
+    printf("  DIFF <v> [v2]         changes from version v to v2 (or to the current text)\n");
+    printf("  RESTORE <v>           go back to version v (current text is saved first)\n");
     printf("  AUTOCOMPLETE <prefix> / AUTOCORRECT <word>   (ask the server)\n");
     printf("  COR <word>            autocorrect using the local dictionary\n");
     printf("  QUIT\n");

@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SCHEMA_VERSION 2   /* 1: initial; 2: lines.author, lines.updated_at */
+/* 1: initial; 2: lines.author, lines.updated_at;
+ * 3: versions table, documents.current_vid, 'restore' operations */
+#define SCHEMA_VERSION 3
 
 static sqlite3 *db = NULL;
 static pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -18,7 +20,8 @@ static const char *SCHEMA =
     "  id         INTEGER PRIMARY KEY,"
     "  name       TEXT UNIQUE NOT NULL,"
     "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
-    "  head_rev   INTEGER NOT NULL DEFAULT 0"
+    "  head_rev   INTEGER NOT NULL DEFAULT 0,"
+    "  current_vid INTEGER"           /* version last saved or restored: parent of the next SNAP */
     ");"
     /* Current text of every document, one row per line. */
     "CREATE TABLE IF NOT EXISTS lines ("
@@ -34,20 +37,35 @@ static const char *SCHEMA =
     "  doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
     "  rev      INTEGER NOT NULL,"
     "  user     TEXT,"
-    "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo')),"
+    "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo','restore')),"
     "  type     TEXT NOT NULL CHECK (type IN ('INS','DEL','UPD')),"
     "  position INTEGER NOT NULL,"
     "  old_text TEXT,"
     "  new_text TEXT,"
     "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
     "  PRIMARY KEY (doc_id, rev)"
+    ");"
+    /* Saved versions. parent_vid makes them a tree: restoring an old version
+     * and saving again starts a new branch. */
+    "CREATE TABLE IF NOT EXISTS versions ("
+    "  doc_id     INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
+    "  vid        INTEGER NOT NULL,"   /* 1, 2, 3 ... per document */
+    "  parent_vid INTEGER,"
+    "  rev        INTEGER NOT NULL,"   /* document revision it was taken at */
+    "  label      TEXT,"
+    "  author     TEXT,"
+    "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+    "  content    TEXT NOT NULL,"
+    "  PRIMARY KEY (doc_id, vid)"
     ");";
 
 /* Prepared once in storage_open, reused for every call. */
 enum {
     ST_FIND_DOC, ST_CREATE_DOC, ST_DOC_REV, ST_LOAD_LINES,
     ST_SHIFT, ST_UNFLIP, ST_INSERT_LINE, ST_DELETE_LINE, ST_UPDATE_LINE,
-    ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME, ST_COUNT
+    ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME,
+    ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
+    ST_COUNT
 };
 
 static const char *SQL[ST_COUNT] = {
@@ -78,6 +96,29 @@ static const char *SQL[ST_COUNT] = {
                        " FROM operations WHERE doc_id = ?1 ORDER BY rev DESC LIMIT ?2",
     [ST_BLAME]       = "SELECT line_no, author, datetime(updated_at, 'unixepoch', 'localtime'), text"
                        " FROM lines WHERE doc_id = ?1 ORDER BY line_no",
+    [ST_CUR_VID]     = "SELECT current_vid FROM documents WHERE id = ?1",
+    [ST_NEXT_VID]    = "SELECT COALESCE(MAX(vid), 0) + 1 FROM versions WHERE doc_id = ?1",
+    [ST_INSERT_VERSION] = "INSERT INTO versions(doc_id, vid, parent_vid, rev, label, author, content)"
+                       " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    [ST_SET_CUR_VID] = "UPDATE documents SET current_vid = ?2 WHERE id = ?1",
+    [ST_GET_VERSION] = "SELECT content FROM versions WHERE doc_id = ?1 AND vid = ?2",
+    /* Walk the version tree depth-first with a recursive query. Each row's
+     * path is its ancestors' ids, zero-padded, so sorting by path lists every
+     * version right after its parent. */
+    [ST_VERSIONS]    = "WITH RECURSIVE tree(vid, depth, path) AS ("
+                       "  SELECT vid, 0, printf('%010d', vid) FROM versions"
+                       "   WHERE doc_id = ?1 AND parent_vid IS NULL"
+                       "  UNION ALL"
+                       "  SELECT v.vid, t.depth + 1, t.path || '.' || printf('%010d', v.vid)"
+                       "   FROM versions v JOIN tree t ON v.parent_vid = t.vid"
+                       "   WHERE v.doc_id = ?1"
+                       ")"
+                       " SELECT v.vid, t.depth, v.label, v.author,"
+                       "  datetime(v.created_at, 'unixepoch', 'localtime'), v.rev,"
+                       "  length(v.content) - length(replace(v.content, char(10), '')),"
+                       "  v.vid IS (SELECT current_vid FROM documents WHERE id = ?1)"
+                       " FROM tree t JOIN versions v ON v.doc_id = ?1 AND v.vid = t.vid"
+                       " ORDER BY t.path",
 };
 
 static sqlite3_stmt *stmt[ST_COUNT];
@@ -127,15 +168,37 @@ static int migrate(void) {
                 v, SCHEMA_VERSION);
         return -1;
     }
-    if (v == 1) {
+    /* v == 0 is a brand-new database: SCHEMA already created everything. */
+    if (v >= 1 && v < SCHEMA_VERSION) {
         if (exec("BEGIN;") < 0) return -1;
-        if (exec("ALTER TABLE lines ADD COLUMN author TEXT;") < 0 ||
-            exec("ALTER TABLE lines ADD COLUMN updated_at INTEGER;") < 0) {
+        int failed = 0;
+        if (v < 2)
+            failed = exec("ALTER TABLE lines ADD COLUMN author TEXT;") < 0 ||
+                     exec("ALTER TABLE lines ADD COLUMN updated_at INTEGER;") < 0;
+        if (!failed && v < 3)
+            /* SQLite cannot change a CHECK constraint in place, so rebuild the
+             * operations table to allow the new 'restore' source. */
+            failed = exec("ALTER TABLE documents ADD COLUMN current_vid INTEGER;") < 0 ||
+                     exec("CREATE TABLE operations_new ("
+                          "  doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
+                          "  rev      INTEGER NOT NULL,"
+                          "  user     TEXT,"
+                          "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo','restore')),"
+                          "  type     TEXT NOT NULL CHECK (type IN ('INS','DEL','UPD')),"
+                          "  position INTEGER NOT NULL,"
+                          "  old_text TEXT,"
+                          "  new_text TEXT,"
+                          "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+                          "  PRIMARY KEY (doc_id, rev));") < 0 ||
+                     exec("INSERT INTO operations_new SELECT * FROM operations;") < 0 ||
+                     exec("DROP TABLE operations;") < 0 ||
+                     exec("ALTER TABLE operations_new RENAME TO operations;") < 0;
+        if (failed) {
             exec("ROLLBACK;");
             return -1;
         }
         if (exec("COMMIT;") < 0) return -1;
-        printf("[STORAGE] Upgraded database schema from v1 to v2\n");
+        printf("[STORAGE] Upgraded database schema from v%d to v%d\n", v, SCHEMA_VERSION);
     }
     char pragma[64];
     snprintf(pragma, sizeof(pragma), "PRAGMA user_version=%d;", SCHEMA_VERSION);
@@ -282,32 +345,36 @@ static const char *type_name(int type) {
     return NULL;
 }
 
-long storage_record_edit(int doc_id, const char *user, const char *source,
-                         int type, int pos, const char *old_text, const char *new_text) {
+/* Reset every statement after a failure, then roll back. Caller holds db_mutex. */
+static void rollback(void) {
+    for (int i = 0; i < ST_COUNT; i++) sqlite3_reset(stmt[i]);
+    exec("ROLLBACK;");
+}
+
+/* Apply one line edit and log it. Caller holds db_mutex and has a transaction
+ * open. Returns the new revision, or -1 (caller rolls back). */
+static long record_edit_tx(int doc_id, const char *user, const char *source,
+                           int type, int pos, const char *old_text, const char *new_text) {
     const char *tname = type_name(type);
     if (!tname) return -1;
-
-    pthread_mutex_lock(&db_mutex);
-    long rev = -1;
-    if (!db || exec("BEGIN IMMEDIATE;") < 0) goto out;
 
     sqlite3_stmt *s;
     switch (type) {
         case INSERT_OP:
-            if (shift_lines(doc_id, pos, +1) < 0) goto rollback;
+            if (shift_lines(doc_id, pos, +1) < 0) return -1;
             s = prep(ST_INSERT_LINE);
             sqlite3_bind_int(s, 1, doc_id);
             sqlite3_bind_int(s, 2, pos);
             sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
-            if (step_one_row(s) < 0) goto rollback;
+            if (step_one_row(s) < 0) return -1;
             break;
         case DELETE_OP:
             s = prep(ST_DELETE_LINE);
             sqlite3_bind_int(s, 1, doc_id);
             sqlite3_bind_int(s, 2, pos);
-            if (step_one_row(s) < 0) goto rollback;
-            if (shift_lines(doc_id, pos + 1, -1) < 0) goto rollback;
+            if (step_one_row(s) < 0) return -1;
+            if (shift_lines(doc_id, pos + 1, -1) < 0) return -1;
             break;
         case UPDATE_OP:
             s = prep(ST_UPDATE_LINE);
@@ -315,17 +382,17 @@ long storage_record_edit(int doc_id, const char *user, const char *source,
             sqlite3_bind_int(s, 2, pos);
             sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
-            if (step_one_row(s) < 0) goto rollback;
+            if (step_one_row(s) < 0) return -1;
             break;
     }
 
     s = prep(ST_BUMP_REV);
     sqlite3_bind_int(s, 1, doc_id);
-    if (step_one_row(s) < 0) goto rollback;
+    if (step_one_row(s) < 0) return -1;
 
     s = prep(ST_DOC_REV);
     sqlite3_bind_int(s, 1, doc_id);
-    if (sqlite3_step(s) != SQLITE_ROW) goto rollback;
+    if (sqlite3_step(s) != SQLITE_ROW) return -1;
     long new_rev = sqlite3_column_int64(s, 0);
     sqlite3_reset(s);
 
@@ -338,18 +405,131 @@ long storage_record_edit(int doc_id, const char *user, const char *source,
     sqlite3_bind_int(s, 6, pos);
     if (old_text) sqlite3_bind_text(s, 7, old_text, -1, SQLITE_TRANSIENT);
     if (new_text) sqlite3_bind_text(s, 8, new_text, -1, SQLITE_TRANSIENT);
-    if (step_one_row(s) < 0) goto rollback;
+    if (step_one_row(s) < 0) return -1;
+    return new_rev;
+}
 
-    if (exec("COMMIT;") < 0) goto rollback;
-    rev = new_rev;
-    goto out;
-
-rollback:
-    for (int i = 0; i < ST_COUNT; i++) sqlite3_reset(stmt[i]);
-    exec("ROLLBACK;");
-out:
+long storage_record_edit(int doc_id, const char *user, const char *source,
+                         int type, int pos, const char *old_text, const char *new_text) {
+    pthread_mutex_lock(&db_mutex);
+    long rev = -1;
+    if (db && exec("BEGIN IMMEDIATE;") == 0) {
+        rev = record_edit_tx(doc_id, user, source, type, pos, old_text, new_text);
+        if (rev < 0 || exec("COMMIT;") < 0) {
+            rollback();
+            rev = -1;
+        }
+    }
     pthread_mutex_unlock(&db_mutex);
     return rev;
+}
+
+/* Save content as a new version, child of the document's current version, and
+ * make it the current version. Caller holds db_mutex and has a transaction
+ * open. Returns the new version id, or -1. */
+static int snapshot_tx(int doc_id, const char *user, const char *label,
+                       const char *content, long rev) {
+    sqlite3_stmt *s = prep(ST_CUR_VID);
+    sqlite3_bind_int(s, 1, doc_id);
+    if (sqlite3_step(s) != SQLITE_ROW) return -1;
+    int has_parent = sqlite3_column_type(s, 0) != SQLITE_NULL;
+    int parent = sqlite3_column_int(s, 0);
+    sqlite3_reset(s);
+
+    s = prep(ST_NEXT_VID);
+    sqlite3_bind_int(s, 1, doc_id);
+    if (sqlite3_step(s) != SQLITE_ROW) return -1;
+    int vid = sqlite3_column_int(s, 0);
+    sqlite3_reset(s);
+
+    s = prep(ST_INSERT_VERSION);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, vid);
+    if (has_parent) sqlite3_bind_int(s, 3, parent);
+    sqlite3_bind_int64(s, 4, rev);
+    if (label && *label) sqlite3_bind_text(s, 5, label, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s, 6, user, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s, 7, content, -1, SQLITE_TRANSIENT);
+    if (step_one_row(s) < 0) return -1;
+
+    s = prep(ST_SET_CUR_VID);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, vid);
+    if (step_one_row(s) < 0) return -1;
+    return vid;
+}
+
+int storage_snapshot(int doc_id, const char *user, const char *label,
+                     const char *content, long rev) {
+    pthread_mutex_lock(&db_mutex);
+    int vid = -1;
+    if (db && exec("BEGIN IMMEDIATE;") == 0) {
+        vid = snapshot_tx(doc_id, user, label, content, rev);
+        if (vid < 0 || exec("COMMIT;") < 0) {
+            rollback();
+            vid = -1;
+        }
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return vid;
+}
+
+int storage_get_version(int doc_id, int vid, char **content) {
+    pthread_mutex_lock(&db_mutex);
+    int found = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_GET_VERSION);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_int(s, 2, vid);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_ROW) {
+            const char *text = (const char *)sqlite3_column_text(s, 0);
+            *content = strdup(text ? text : "");
+            found = *content ? 1 : -1;
+        } else if (rc == SQLITE_DONE) {
+            found = 0;
+        }
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return found;
+}
+
+int storage_restore(int doc_id, const char *user, int target_vid,
+                    const char *current_content, long rev,
+                    const StorageEdit *edits, int n_edits,
+                    int *saved_vid, long *new_rev) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    *saved_vid = 0;
+    *new_rev = rev;
+    if (!db || exec("BEGIN IMMEDIATE;") < 0) goto out;
+
+    if (n_edits > 0) {
+        char label[64];
+        snprintf(label, sizeof(label), "auto: before restoring v%d", target_vid);
+        if ((*saved_vid = snapshot_tx(doc_id, user, label, current_content, rev)) < 0) goto fail;
+    }
+    for (int i = 0; i < n_edits; i++) {
+        long r = record_edit_tx(doc_id, user, "restore", edits[i].type, edits[i].pos,
+                                edits[i].old_text, edits[i].new_text);
+        if (r < 0) goto fail;
+        *new_rev = r;
+    }
+    sqlite3_stmt *s = prep(ST_SET_CUR_VID);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, target_vid);
+    if (step_one_row(s) < 0 || exec("COMMIT;") < 0) goto fail;
+    rc = 0;
+    goto out;
+
+fail:
+    rollback();
+    *saved_vid = 0;
+    *new_rev = rev;
+out:
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
 }
 
 /* ---- growable string for multi-line replies ---- */
@@ -475,6 +655,41 @@ char *storage_blame(int doc_id) {
     if (!ok || (count && !rows)) { free(rows); return NULL; }
     StrBuf out = {0};
     sb_printf(&out, "BLAME %d\n%s", count, rows ? rows : "");
+    free(rows);
+    return sb_finish(&out);
+}
+
+char *storage_versions(int doc_id) {
+    pthread_mutex_lock(&db_mutex);
+    StrBuf body = {0};
+    int count = 0, ok = 0;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_VERSIONS);
+        sqlite3_bind_int(s, 1, doc_id);
+        int r;
+        while ((r = sqlite3_step(s)) == SQLITE_ROW) {
+            const char *label = (const char *)sqlite3_column_text(s, 2);
+            const char *author = (const char *)sqlite3_column_text(s, 3);
+            sb_printf(&body, "%*sv%d%s%s%s by %s at %s (rev %lld, %d lines)%s\n",
+                      2 * sqlite3_column_int(s, 1), "",
+                      sqlite3_column_int(s, 0),
+                      label ? " \"" : "", label ? label : "", label ? "\"" : "",
+                      author ? author : "-",
+                      (const char *)sqlite3_column_text(s, 4),
+                      (long long)sqlite3_column_int64(s, 5),
+                      sqlite3_column_int(s, 6),
+                      sqlite3_column_int(s, 7) ? "  <- current" : "");
+            count++;
+        }
+        ok = (r == SQLITE_DONE);
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+
+    char *rows = sb_finish(&body);
+    if (!ok || (count && !rows)) { free(rows); return NULL; }
+    StrBuf out = {0};
+    sb_printf(&out, "VERSIONS %d\n%s", count, rows ? rows : "");
     free(rows);
     return sb_finish(&out);
 }

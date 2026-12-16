@@ -5,7 +5,6 @@
 #include <pthread.h>
 
 #include "text_buffer.h"
-#include "version.h"
 #include "trie_suggest.h"
 
 #define DOC_NAME_MAX 64
@@ -17,9 +16,8 @@ typedef struct Document {
     int id;                         /* row id in the documents table */
     char name[DOC_NAME_MAX + 1];
     TextBuffer *buf;
-    VersionTree vtree;              /* snapshots (in memory only for now) */
     long rev;                       /* revision number, +1 per change */
-    pthread_mutex_t lock;           /* guards buf, vtree and rev */
+    pthread_mutex_t lock;           /* guards buf and rev */
     struct Document *next;
 } Document;
 
