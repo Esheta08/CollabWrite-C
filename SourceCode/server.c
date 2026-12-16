@@ -33,7 +33,10 @@
  *   doc->lock     : one document's text, undo/redo history, versions and rev.
  *                   Edits are saved and broadcast while it is held, so every
  *                   client in the room sees edits in the order they were applied.
- *   clients_mutex : the client list and each client's open document.
+ *   clients_mutex : the client list and each client's name, open document and cursor.
+ *                   A client's own thread may read its own fields without it,
+ *                   because it is the only thread that changes them (cursors
+ *                   moved by other people's edits are only read under the lock).
  *   storage       : SQLite access has its own internal lock, taken last.
  *   dict_mutex    : the trie and the dictionary file. Never nested with the others.
  */
@@ -45,10 +48,18 @@ static volatile sig_atomic_t g_running = 1;
 
 Client *clients = NULL;
 static int client_count = 0;
+static int guest_seq = 0;
 pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dict_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---------- client list ---------- */
+
+/* Caller holds clients_mutex. */
+static int name_in_use(const char *name, const Client *except) {
+    for (Client *c = clients; c; c = c->next)
+        if (c != except && strcmp(c->user, name) == 0) return 1;
+    return 0;
+}
 
 Client *add_client(int sock, const char *addr) {
     pthread_mutex_lock(&clients_mutex);
@@ -63,6 +74,8 @@ Client *add_client(int sock, const char *addr) {
     }
     c->sock = sock;
     snprintf(c->addr, sizeof(c->addr), "%s", addr);
+    do snprintf(c->user, sizeof(c->user), "guest%d", ++guest_seq);
+    while (name_in_use(c->user, NULL));
     c->next = clients;
     clients = c;
     client_count++;
@@ -83,12 +96,12 @@ void remove_client(Client *c) {
     free(c);
 }
 
-void broadcast_doc(Document *d, const char *msg) {
+void broadcast_doc(Document *d, const char *msg, Client *except) {
     size_t len = strlen(msg);
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) {
         /* A failed send means that client went away; its own thread cleans it up. */
-        if (c->doc == d) send_all(c->sock, msg, len);
+        if (c->doc == d && c != except) send_all(c->sock, msg, len);
     }
     pthread_mutex_unlock(&clients_mutex);
 }
@@ -105,13 +118,13 @@ static char *vformat(const char *fmt, va_list ap) {
     return s;
 }
 
-static void broadcast_docf(Document *d, const char *fmt, ...) {
+static void broadcast_docf(Document *d, Client *except, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *msg = vformat(fmt, ap);
     va_end(ap);
     if (msg) {
-        broadcast_doc(d, msg);
+        broadcast_doc(d, msg, except);
         free(msg);
     }
 }
@@ -220,9 +233,10 @@ void handle_autocorrect_request(int client_sock, const char *word) {
 
 enum { DOC_OPEN, DOC_CREATE, DOC_OPEN_OR_CREATE };
 
-static int valid_doc_name(const char *name) {
+/* Document and user names: 1..max letters, digits, '_', '-' or '.'. */
+static int valid_name(const char *name, size_t max) {
     size_t n = strlen(name);
-    if (n == 0 || n > DOC_NAME_MAX) return 0;
+    if (n == 0 || n > max) return 0;
     for (const char *p = name; *p; p++)
         if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return 0;
     return 1;
@@ -286,25 +300,47 @@ static Document *get_document(const char *name, int mode, const char **err) {
  * captured and sent while d->lock is held, so the client then receives every
  * later edit as an APPLY message exactly once: none missed, none doubled. */
 static void join_document(Client *c, Document *d) {
+    Document *old = c->doc;
     pthread_mutex_lock(&d->lock);
     char *text = buffer_to_string(d->buf);
     pthread_mutex_lock(&clients_mutex);
     c->doc = d;
+    c->cursor = 0;
     pthread_mutex_unlock(&clients_mutex);
     replyf(c->sock, "OPENED %s rev %ld\nDOC %d\n%s",
            d->name, d->rev, d->buf->line_count, text ? text : "");
+    if (old != d) broadcast_docf(d, c, "JOIN %s\n", c->user);
     pthread_mutex_unlock(&d->lock);
     free(text);
+
+    if (old && old != d) broadcast_docf(old, NULL, "LEAVE %s\n", c->user);
+}
+
+/* Keep everyone's cursor on the same line of text when lines are inserted or
+ * deleted above it, and put the editor's own cursor on the line they changed.
+ * Caller holds d->lock (and has applied the change, so line_count is current). */
+static void move_cursors(Document *d, Client *editor, int type, int pos) {
+    int last = d->buf->line_count > 0 ? d->buf->line_count - 1 : 0;
+    pthread_mutex_lock(&clients_mutex);
+    for (Client *c = clients; c; c = c->next) {
+        if (c->doc != d) continue;
+        if (c == editor) c->cursor = pos;
+        else if (type == INSERT_OP && c->cursor >= pos) c->cursor++;
+        else if (type == DELETE_OP && c->cursor > pos) c->cursor--;
+        if (c->cursor > last) c->cursor = last;
+    }
+    pthread_mutex_unlock(&clients_mutex);
 }
 
 /* Tell everyone in the room about a change, in the same format for edits,
  * undos and redos. Caller holds d->lock. */
-static void announce(Document *d, int type, int pos, const char *new_text) {
+static void announce(Document *d, Client *by, int type, int pos, const char *new_text) {
     switch (type) {
-        case INSERT_OP: broadcast_docf(d, "APPLY INS %d %s\n", pos, new_text); break;
-        case DELETE_OP: broadcast_docf(d, "APPLY DEL %d\n", pos); break;
-        case UPDATE_OP: broadcast_docf(d, "APPLY UPD %d %s\n", pos, new_text); break;
+        case INSERT_OP: broadcast_docf(d, NULL, "APPLY %s INS %d %s\n", by->user, pos, new_text); break;
+        case DELETE_OP: broadcast_docf(d, NULL, "APPLY %s DEL %d\n", by->user, pos); break;
+        case UPDATE_OP: broadcast_docf(d, NULL, "APPLY %s UPD %d %s\n", by->user, pos, new_text); break;
     }
+    move_cursors(d, by, type, pos);
 }
 
 /* ---------- command parsing ---------- */
@@ -352,7 +388,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage) {
     const char *old_text = (type == INSERT_OP) ? NULL : getLine(d->buf, pos);
     const char *new_text = (type == DELETE_OP) ? NULL : args;
 
-    long rev = storage_record_edit(d->id, c->addr, "edit", type, pos, old_text, new_text);
+    long rev = storage_record_edit(d->id, c->user, "edit", type, pos, old_text, new_text);
     if (rev < 0) {
         pthread_mutex_unlock(&d->lock);
         replyf(c->sock, "ERR could not save edit\n");
@@ -364,7 +400,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage) {
         case DELETE_OP: deleteLine(d->buf, pos); break;
         case UPDATE_OP: updateLine(d->buf, pos, args); break;
     }
-    announce(d, type, pos, new_text);
+    announce(d, c, type, pos, new_text);
     pthread_mutex_unlock(&d->lock);
 
     if (new_text) learn_words(new_text);
@@ -392,7 +428,7 @@ static void undo_redo_command(Client *c, int is_undo) {
         }
     }
 
-    long rev = storage_record_edit(d->id, c->addr, is_undo ? "undo" : "redo",
+    long rev = storage_record_edit(d->id, c->user, is_undo ? "undo" : "redo",
                                    type, op->position, old_text, new_text);
     if (rev < 0) {
         pthread_mutex_unlock(&d->lock);
@@ -403,12 +439,12 @@ static void undo_redo_command(Client *c, int is_undo) {
     /* op only moves between the undo and redo stacks, so its text stays valid. */
     if (is_undo) undo(d->buf);
     else redo(d->buf);
-    announce(d, type, op->position, new_text);
+    announce(d, c, type, op->position, new_text);
     pthread_mutex_unlock(&d->lock);
 }
 
 static void open_command(Client *c, const char *name, int mode) {
-    if (!valid_doc_name(name)) {
+    if (!valid_name(name, DOC_NAME_MAX)) {
         replyf(c->sock, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
         return;
     }
@@ -419,6 +455,73 @@ static void open_command(Client *c, const char *name, int mode) {
         return;
     }
     join_document(c, d);
+}
+
+/* LOGIN <name>: pick a display name. Tells the room about the change. */
+static void login_command(Client *c, const char *name) {
+    if (!valid_name(name, USER_NAME_MAX)) {
+        replyf(c->sock, "ERR user names are 1-%d letters, digits, '_', '-' or '.'\n", USER_NAME_MAX);
+        return;
+    }
+    char old[USER_NAME_MAX + 1];
+    pthread_mutex_lock(&clients_mutex);
+    if (name_in_use(name, c)) {
+        pthread_mutex_unlock(&clients_mutex);
+        replyf(c->sock, "ERR name '%s' is already in use\n", name);
+        return;
+    }
+    snprintf(old, sizeof(old), "%s", c->user);
+    snprintf(c->user, sizeof(c->user), "%s", name);
+    pthread_mutex_unlock(&clients_mutex);
+
+    replyf(c->sock, "WELCOME %s\n", c->user);
+    if (strcmp(old, c->user) != 0)
+        broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
+}
+
+/* WHO: everyone in this document and the line they are on. */
+static void who_command(Client *c) {
+    size_t cap = 32, len = 0;
+    int count = 0;
+    pthread_mutex_lock(&clients_mutex);
+    for (Client *o = clients; o; o = o->next)
+        if (o->doc == c->doc) cap += strlen(o->user) + 32;
+    char *rows = malloc(cap);
+    if (rows) {
+        rows[0] = '\0';
+        for (Client *o = clients; o; o = o->next) {
+            if (o->doc != c->doc) continue;
+            len += (size_t)snprintf(rows + len, cap - len, "%s line %d%s\n",
+                                    o->user, o->cursor, o == c ? " (you)" : "");
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&clients_mutex);
+    if (!rows) return;
+    replyf(c->sock, "USERS %d\n%s", count, rows);
+    free(rows);
+}
+
+/* CURSOR <line>: say which line you are on; the rest of the room is told. */
+static void cursor_command(Client *c, char *args) {
+    int line;
+    if (parse_pos(&args, &line) < 0) {
+        replyf(c->sock, "ERR usage: CURSOR <line>\n");
+        return;
+    }
+    Document *d = c->doc;
+    pthread_mutex_lock(&d->lock);
+    int last = d->buf->line_count > 0 ? d->buf->line_count - 1 : 0;
+    if (line > last) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c->sock, "ERR invalid line %d\n", line);
+        return;
+    }
+    pthread_mutex_lock(&clients_mutex);
+    c->cursor = line;
+    pthread_mutex_unlock(&clients_mutex);
+    broadcast_docf(d, c, "CURSOR %s %d\n", c->user, line);
+    pthread_mutex_unlock(&d->lock);
 }
 
 static void reply_owned(int sock, char *text) {
@@ -447,6 +550,10 @@ static void handle_command(Client *c, char *line) {
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);
     else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
     else if (strcmp(line, "LIST") == 0)       reply_owned(sock, storage_list_docs());
+    else if ((args = match_cmd(line, "LOGIN")))  login_command(c, args);
+    else if (strcmp(line, "WHO") == 0)        who_command(c);
+    else if ((args = match_cmd(line, "CURSOR"))) cursor_command(c, args);
+    else if (strcmp(line, "BLAME") == 0)      reply_owned(sock, storage_blame(d->id));
     else if ((args = match_cmd(line, "HISTORY"))) {
         int n = 10;
         if (*args && (parse_pos(&args, &n) < 0 || n < 1)) {
@@ -459,7 +566,7 @@ static void handle_command(Client *c, char *line) {
     else if (strcmp(line, "SNAP") == 0) {
         pthread_mutex_lock(&d->lock);
         VersionNode *v = vtree_snapshot(&d->vtree, d->buf);
-        if (v) broadcast_docf(d, "SNAPSHOT v%d\n", v->id);
+        if (v) broadcast_docf(d, NULL, "SNAPSHOT v%d\n", v->id);
         pthread_mutex_unlock(&d->lock);
         if (!v) replyf(sock, "ERR snapshot failed\n");
     }
@@ -499,6 +606,7 @@ static void *client_thread(void *arg) {
         close(sock);
         return NULL;
     }
+    replyf(sock, "WELCOME %s\n", c->user);
     join_document(c, d);
 
     /* TCP is a byte stream: one recv() can hold half a command or several.
@@ -528,6 +636,7 @@ static void *client_thread(void *arg) {
         }
     }
 
+    broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
     remove_client(c);
     close(sock);
     return NULL;

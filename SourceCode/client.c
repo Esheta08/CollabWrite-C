@@ -15,13 +15,15 @@
 #define DICT_FILE "words.txt"
 #endif
 
+#define USER_NAME_LEN 64
+
 static int sockfd;
 static int use_local_suggestions = 1;
 
 /* Commands the server understands. Anything else is not sent. */
 static const char *SERVER_COMMANDS[] = {
     "INS", "DEL", "UPD", "UNDO", "REDO", "SNAP", "GET", "PRINT",
-    "NEW", "OPEN", "LIST", "HISTORY",
+    "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "WHO", "CURSOR", "BLAME",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
 };
 
@@ -113,6 +115,7 @@ static void load_local_dictionary(const char *path) {
 
 int main(int argc, char **argv) {
     const char *server_ip = (argc >= 2) ? argv[1] : "127.0.0.1";
+    const char *user_name = (argc >= 3) ? argv[2] : NULL;
 
     signal(SIGPIPE, SIG_IGN);   /* a dropped connection shouldn't kill the client */
 
@@ -148,6 +151,10 @@ int main(int argc, char **argv) {
     printf("  OPEN <name>           switch to an existing document\n");
     printf("  LIST                  list all documents\n");
     printf("  HISTORY [n]           last n changes to this document (default 10)\n");
+    printf("  LOGIN <name>          choose your user name\n");
+    printf("  WHO                   who is in this document and which line they are on\n");
+    printf("  CURSOR <line>         tell others which line you are on\n");
+    printf("  BLAME                 who last changed each line, and when\n");
     printf("  AUTOCOMPLETE <prefix> / AUTOCORRECT <word>   (ask the server)\n");
     printf("  COR <word>            autocorrect using the local dictionary\n");
     printf("  QUIT\n");
@@ -155,6 +162,13 @@ int main(int argc, char **argv) {
 
     pthread_t tid;
     pthread_create(&tid, NULL, recv_thread, NULL);
+
+    if (user_name) {
+        char login[USER_NAME_LEN + 16];
+        int n = snprintf(login, sizeof(login), "LOGIN %s\n", user_name);
+        if (n > 0 && (size_t)n < sizeof(login)) send_all(sockfd, login, (size_t)n);
+        else fprintf(stderr, "User name too long; staying a guest.\n");
+    }
 
     char line[BUFSIZE];
     while (1) {

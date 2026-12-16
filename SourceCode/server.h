@@ -9,6 +9,7 @@
 #include "trie_suggest.h"
 
 #define DOC_NAME_MAX 64
+#define USER_NAME_MAX 32
 #define DEFAULT_DOC "default"
 
 /* An open document: its in-memory copy plus everything that belongs to it. */
@@ -24,20 +25,24 @@ typedef struct Document {
 
 typedef struct Client {
     int sock;
-    char addr[64];                  /* "ip:port", recorded as the author of edits */
+    char addr[64];                  /* "ip:port", for server logs */
+    char user[USER_NAME_MAX + 1];   /* display name, unique among connected clients;
+                                       recorded as the author of this client's edits */
     Document *doc;                  /* document this client has open (its "room") */
+    int cursor;                     /* line this client is on in its document */
     struct Client *next;
 } Client;
 
 extern Client *clients;
 extern pthread_mutex_t clients_mutex;
 
-/* Returns the new client, or NULL if the server already has MAX_CLIENTS clients. */
+/* Returns the new client (named guestN), or NULL if the server already has
+ * MAX_CLIENTS clients. */
 Client *add_client(int sock, const char *addr);
 void remove_client(Client *c);
 
-/* Send msg to every client that has document d open. */
-void broadcast_doc(Document *d, const char *msg);
+/* Send msg to every client that has document d open, except `except` (may be NULL). */
+void broadcast_doc(Document *d, const char *msg, Client *except);
 
 void handle_autocomplete_request(int client_sock, const char *prefix);
 void handle_autocorrect_request(int client_sock, const char *word);

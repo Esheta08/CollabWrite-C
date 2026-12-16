@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SCHEMA_VERSION 1
+#define SCHEMA_VERSION 2   /* 1: initial; 2: lines.author, lines.updated_at */
 
 static sqlite3 *db = NULL;
 static pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -25,6 +25,8 @@ static const char *SCHEMA =
     "  doc_id  INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
     "  line_no INTEGER NOT NULL,"
     "  text    TEXT    NOT NULL,"
+    "  author  TEXT,"                 /* who last wrote this line */
+    "  updated_at INTEGER,"           /* when (unix time) */
     "  PRIMARY KEY (doc_id, line_no)"
     ");"
     /* Append-only log: one row per change, numbered per document. */
@@ -45,7 +47,7 @@ static const char *SCHEMA =
 enum {
     ST_FIND_DOC, ST_CREATE_DOC, ST_DOC_REV, ST_LOAD_LINES,
     ST_SHIFT, ST_UNFLIP, ST_INSERT_LINE, ST_DELETE_LINE, ST_UPDATE_LINE,
-    ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_COUNT
+    ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME, ST_COUNT
 };
 
 static const char *SQL[ST_COUNT] = {
@@ -60,9 +62,11 @@ static const char *SQL[ST_COUNT] = {
                        " WHERE doc_id = ?1 AND line_no >= ?2",
     [ST_UNFLIP]      = "UPDATE lines SET line_no = -1 - line_no"
                        " WHERE doc_id = ?1 AND line_no < 0",
-    [ST_INSERT_LINE] = "INSERT INTO lines(doc_id, line_no, text) VALUES (?1, ?2, ?3)",
+    [ST_INSERT_LINE] = "INSERT INTO lines(doc_id, line_no, text, author, updated_at)"
+                       " VALUES (?1, ?2, ?3, ?4, strftime('%s','now'))",
     [ST_DELETE_LINE] = "DELETE FROM lines WHERE doc_id = ?1 AND line_no = ?2",
-    [ST_UPDATE_LINE] = "UPDATE lines SET text = ?3 WHERE doc_id = ?1 AND line_no = ?2",
+    [ST_UPDATE_LINE] = "UPDATE lines SET text = ?3, author = ?4, updated_at = strftime('%s','now')"
+                       " WHERE doc_id = ?1 AND line_no = ?2",
     [ST_BUMP_REV]    = "UPDATE documents SET head_rev = head_rev + 1 WHERE id = ?1",
     [ST_INSERT_OP]   = "INSERT INTO operations(doc_id, rev, user, source, type, position,"
                        " old_text, new_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -72,6 +76,8 @@ static const char *SQL[ST_COUNT] = {
     [ST_HISTORY]     = "SELECT rev, datetime(ts, 'unixepoch', 'localtime'), user, source,"
                        " type, position, old_text, new_text"
                        " FROM operations WHERE doc_id = ?1 ORDER BY rev DESC LIMIT ?2",
+    [ST_BLAME]       = "SELECT line_no, author, datetime(updated_at, 'unixepoch', 'localtime'), text"
+                       " FROM lines WHERE doc_id = ?1 ORDER BY line_no",
 };
 
 static sqlite3_stmt *stmt[ST_COUNT];
@@ -103,6 +109,39 @@ static int exec(const char *sql) {
     return 0;
 }
 
+static int get_user_version(void) {
+    sqlite3_stmt *s;
+    int v = -1;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &s, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_step(s) == SQLITE_ROW) v = sqlite3_column_int(s, 0);
+    sqlite3_finalize(s);
+    return v;
+}
+
+/* Bring a database created by an older version of the server up to date. */
+static int migrate(void) {
+    int v = get_user_version();
+    if (v < 0) return -1;
+    if (v > SCHEMA_VERSION) {
+        fprintf(stderr, "[STORAGE] Database schema v%d is newer than this server (v%d)\n",
+                v, SCHEMA_VERSION);
+        return -1;
+    }
+    if (v == 1) {
+        if (exec("BEGIN;") < 0) return -1;
+        if (exec("ALTER TABLE lines ADD COLUMN author TEXT;") < 0 ||
+            exec("ALTER TABLE lines ADD COLUMN updated_at INTEGER;") < 0) {
+            exec("ROLLBACK;");
+            return -1;
+        }
+        if (exec("COMMIT;") < 0) return -1;
+        printf("[STORAGE] Upgraded database schema from v1 to v2\n");
+    }
+    char pragma[64];
+    snprintf(pragma, sizeof(pragma), "PRAGMA user_version=%d;", SCHEMA_VERSION);
+    return exec(pragma);
+}
+
 int storage_open(const char *path) {
     pthread_mutex_lock(&db_mutex);
     int rc = -1;
@@ -116,12 +155,9 @@ int storage_open(const char *path) {
     if (exec("PRAGMA journal_mode=WAL;") < 0 ||   /* crash-safe, readers don't block the writer */
         exec("PRAGMA synchronous=NORMAL;") < 0 ||
         exec("PRAGMA foreign_keys=ON;") < 0 ||
-        exec(SCHEMA) < 0)
+        exec(SCHEMA) < 0 ||
+        migrate() < 0)
         goto fail;
-
-    char pragma[64];
-    snprintf(pragma, sizeof(pragma), "PRAGMA user_version=%d;", SCHEMA_VERSION);
-    if (exec(pragma) < 0) goto fail;
 
     for (int i = 0; i < ST_COUNT; i++) {
         if (sqlite3_prepare_v2(db, SQL[i], -1, &stmt[i], NULL) != SQLITE_OK) {
@@ -263,6 +299,7 @@ long storage_record_edit(int doc_id, const char *user, const char *source,
             sqlite3_bind_int(s, 1, doc_id);
             sqlite3_bind_int(s, 2, pos);
             sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
             if (step_one_row(s) < 0) goto rollback;
             break;
         case DELETE_OP:
@@ -277,6 +314,7 @@ long storage_record_edit(int doc_id, const char *user, const char *source,
             sqlite3_bind_int(s, 1, doc_id);
             sqlite3_bind_int(s, 2, pos);
             sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
             if (step_one_row(s) < 0) goto rollback;
             break;
     }
@@ -406,6 +444,37 @@ char *storage_history(int doc_id, int limit) {
     if (!ok || (count && !rows)) { free(rows); return NULL; }
     StrBuf out = {0};
     sb_printf(&out, "HISTORY %d\n%s", count, rows ? rows : "");
+    free(rows);
+    return sb_finish(&out);
+}
+
+char *storage_blame(int doc_id) {
+    pthread_mutex_lock(&db_mutex);
+    StrBuf body = {0};
+    int count = 0, ok = 0;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_BLAME);
+        sqlite3_bind_int(s, 1, doc_id);
+        int r;
+        while ((r = sqlite3_step(s)) == SQLITE_ROW) {
+            const char *author = (const char *)sqlite3_column_text(s, 1);
+            const char *when = (const char *)sqlite3_column_text(s, 2);
+            sb_printf(&body, "%d %s %s | %s\n",
+                      sqlite3_column_int(s, 0),
+                      author ? author : "-",
+                      when ? when : "-",
+                      (const char *)sqlite3_column_text(s, 3));
+            count++;
+        }
+        ok = (r == SQLITE_DONE);
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+
+    char *rows = sb_finish(&body);
+    if (!ok || (count && !rows)) { free(rows); return NULL; }
+    StrBuf out = {0};
+    sb_printf(&out, "BLAME %d\n%s", count, rows ? rows : "");
     free(rows);
     return sb_finish(&out);
 }

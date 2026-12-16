@@ -30,8 +30,9 @@ Run both from the project root so they find `SourceCode/words.txt`.
 ```bash
 ./server                    # listens on port 12345
 ./server -d notes.db -w SourceCode/words.txt   # pick the database / dictionary
-./client                    # connects to 127.0.0.1
-./client 192.168.1.20       # connects to another machine on the LAN
+./client                    # connects to 127.0.0.1 as a guest
+./client 127.0.0.1 alice    # connects and logs in as alice
+./client 192.168.1.20 bob   # connects to another machine on the LAN
 ```
 
 Stop the server with Ctrl+C.
@@ -46,6 +47,17 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
 - `NEW <name>` creates a document and `OPEN <name>` switches to one; the server replies with its full text.
 - Every change (including undo and redo) is logged with its author and time; `HISTORY` shows the latest ones.
 
+## Users and presence
+
+- Each connection gets a name: `guestN` until it sends `LOGIN <name>`. Names must be unique among
+  connected users and use 1-32 letters, digits, `_`, `-` or `.`.
+- Clients in the same document are told when someone joins (`JOIN`), leaves (`LEAVE`) or renames (`RENAME`).
+- Every edit message names its author (`APPLY alice INS 0 hello`), and the author is saved with the line.
+- Each user has a cursor (the line they are on). It moves to the line you edit, can be set with
+  `CURSOR <line>`, and shifts automatically when someone inserts or deletes lines above it.
+  `WHO` lists everyone in the document with their cursor.
+- `BLAME` shows who last changed each line and when.
+
 Tables: `documents` (name, revision), `lines` (current text, one row per line) and
 `operations` (the change log). You can inspect them with `sqlite3 collabwrite.db`.
 
@@ -56,21 +68,28 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 
 | Client sends | Server reply |
 |---|---|
-| `INS <pos> <text>` | `APPLY INS <pos> <text>` to clients in the same document |
-| `DEL <pos>` | `APPLY DEL <pos>` to clients in the same document |
-| `UPD <pos> <text>` | `APPLY UPD <pos> <text>` to clients in the same document |
-| `UNDO` / `REDO` | the resulting change as `APPLY INS/DEL/UPD ...` to clients in the same document |
+| `INS <pos> <text>` | `APPLY <user> INS <pos> <text>` to clients in the same document |
+| `DEL <pos>` | `APPLY <user> DEL <pos>` to clients in the same document |
+| `UPD <pos> <text>` | `APPLY <user> UPD <pos> <text>` to clients in the same document |
+| `UNDO` / `REDO` | the resulting change as `APPLY <user> INS/DEL/UPD ...` to clients in the same document |
 | `SNAP` | `SNAPSHOT v<id>` to clients in the same document |
 | `NEW <name>` | creates the document, then `OPENED <name> rev <n>` and its text (as for `GET`) |
 | `OPEN <name>` | `OPENED <name> rev <n>` and the document's text |
 | `LIST` | `DOCS <count>` then one `<name> <lines> lines, rev <rev>` per document |
 | `HISTORY [n]` | `HISTORY <count>` then up to n changes (default 10, max 100), newest first |
+| `LOGIN <name>` | `WELCOME <name>`; others in the document get `RENAME <old> <new>` |
+| `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
+| `CURSOR <line>` | others in the document get `CURSOR <user> <line>` |
+| `BLAME` | `BLAME <count>` then `<line> <author> <date> <time> \| <text>` for every line |
 | `GET` | `DOC <line count>` followed by the document |
 | `PRINT` | prints the document on the server console |
 | `AUTOCOMPLETE <prefix>` | `SUGGEST w1,w2,...` (up to 5) |
 | `AUTOCORRECT <word>` | `CORRECT w1,w2,...` (up to 3) |
 
 Errors come back to the sender only as `ERR <reason>`.
+
+On connecting, the server sends `WELCOME <guest name>`, then `OPENED default ...` with the text.
+Others in a document receive `JOIN <user>` and `LEAVE <user>` as people arrive and go.
 
 The client also supports `COR <word>` (autocorrect using its local dictionary) and `QUIT`.
 Text that is not a command is not sent; the client shows completions for its last word instead.
@@ -82,5 +101,6 @@ Text that is not a command is not sent; the client shows completions for its las
 - Undo/redo history is shared by all users.
 - Undo/redo history and `SNAP` versions are kept in memory and are lost on restart
   (the text itself and the `HISTORY` log are saved).
-- Edits are attributed to the client's IP address and port until user names are added.
+- There are no passwords: anyone can log in as any name that is not currently connected.
+- Lines written before user names existed have no author in `BLAME` (shown as `-`).
 
