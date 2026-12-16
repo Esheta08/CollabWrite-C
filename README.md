@@ -132,6 +132,9 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 
 Errors come back to the sender only as `ERR <reason>`.
 
+The server queues messages for each client and sends them from a separate thread, so a client
+that reads slowly never holds up anyone else. A client that falls more than 4 MB behind is disconnected.
+
 On connecting, the server sends `WELCOME <guest name>`, then `OPENED default ...` with the text.
 Others in a document receive `JOIN <user>` and `LEAVE <user>` as people arrive and go.
 

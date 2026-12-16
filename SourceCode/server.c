@@ -35,6 +35,8 @@
  *                   Edits are saved and broadcast while it is held, so every
  *                   client in the room sees edits in the order they were applied.
  *   clients_mutex : the client list and each client's name, open document and cursor.
+ *   c->out_lock   : one client's outgoing queue. Taken last, held only briefly;
+ *                   nothing ever waits on the network while holding any lock.
  *                   A client's own thread may read its own fields without it,
  *                   because it is the only thread that changes them (cursors
  *                   moved by other people's edits are only read under the lock).
@@ -74,6 +76,8 @@ Client *add_client(int sock, const char *addr) {
         return NULL;
     }
     c->sock = sock;
+    pthread_mutex_init(&c->out_lock, NULL);
+    pthread_cond_init(&c->out_cond, NULL);
     snprintf(c->addr, sizeof(c->addr), "%s", addr);
     do snprintf(c->user, sizeof(c->user), "guest%d", ++guest_seq);
     while (name_in_use(c->user, NULL));
@@ -94,7 +98,85 @@ void remove_client(Client *c) {
         }
     }
     pthread_mutex_unlock(&clients_mutex);
+}
+
+/* Free a client that is off the list and whose writer has finished (or never started). */
+static void destroy_client(Client *c) {
+    OutMsg *m = c->out_head;
+    while (m) {
+        OutMsg *next = m->next;
+        free(m);
+        m = next;
+    }
+    pthread_mutex_destroy(&c->out_lock);
+    pthread_cond_destroy(&c->out_cond);
     free(c);
+}
+
+void client_send(Client *c, const char *msg, size_t len) {
+    pthread_mutex_lock(&c->out_lock);
+    if (c->out_closed) {
+        pthread_mutex_unlock(&c->out_lock);
+        return;
+    }
+    /* Judge by what is already waiting, so one large reply (a big GET) to a
+     * client that is keeping up is always allowed. */
+    if (c->out_bytes > MAX_CLIENT_BACKLOG) {
+        /* Not reading fast enough. Stop queueing and cut the connection: the
+         * writer's send fails and the client's reader thread sees the close
+         * and cleans up (which also tells the room it left). */
+        size_t behind = c->out_bytes;
+        c->out_closed = 1;
+        shutdown(c->sock, SHUT_RDWR);
+        pthread_cond_signal(&c->out_cond);
+        pthread_mutex_unlock(&c->out_lock);
+        printf("[SERVER] Disconnecting %s (%s): too slow, %zu bytes waiting\n", c->user, c->addr, behind);
+        fflush(stdout);
+        return;
+    }
+    OutMsg *m = malloc(sizeof(OutMsg) + len);
+    if (m) {
+        m->next = NULL;
+        m->len = len;
+        memcpy(m->data, msg, len);
+        if (c->out_tail) c->out_tail->next = m;
+        else c->out_head = m;
+        c->out_tail = m;
+        c->out_bytes += len;
+        pthread_cond_signal(&c->out_cond);
+    }
+    pthread_mutex_unlock(&c->out_lock);
+}
+
+/* Sends c's queued messages in order. Holds no lock while sending. Exits once
+ * the queue is empty and closed, or the connection fails. */
+static void *writer_thread(void *arg) {
+    Client *c = (Client*)arg;
+    for (;;) {
+        pthread_mutex_lock(&c->out_lock);
+        while (!c->out_head && !c->out_closed) pthread_cond_wait(&c->out_cond, &c->out_lock);
+        OutMsg *m = c->out_head;
+        if (m) {
+            c->out_head = m->next;
+            if (!c->out_head) c->out_tail = NULL;
+            /* Only messages still waiting count as backlog: a client in the
+             * middle of downloading one large reply is not "behind". */
+            c->out_bytes -= m->len;
+        }
+        pthread_mutex_unlock(&c->out_lock);
+        if (!m) break;                       /* closed and nothing left */
+
+        int rc = send_all(c->sock, m->data, m->len);
+        free(m);
+        if (rc < 0) {
+            pthread_mutex_lock(&c->out_lock);
+            c->out_closed = 1;               /* connection gone: drop the rest */
+            pthread_mutex_unlock(&c->out_lock);
+            shutdown(c->sock, SHUT_RDWR);    /* make sure the reader notices too */
+            break;
+        }
+    }
+    return NULL;
 }
 
 void broadcast_doc(Document *d, const char *msg, Client *except) {
@@ -102,7 +184,7 @@ void broadcast_doc(Document *d, const char *msg, Client *except) {
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) {
         /* A failed send means that client went away; its own thread cleans it up. */
-        if (c->doc == d && c != except) send_all(c->sock, msg, len);
+        if (c->doc == d && c != except) client_send(c, msg, len);
     }
     pthread_mutex_unlock(&clients_mutex);
 }
@@ -130,13 +212,13 @@ static void broadcast_docf(Document *d, Client *except, const char *fmt, ...) {
     }
 }
 
-static void replyf(int sock, const char *fmt, ...) {
+static void replyf(Client *c, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *msg = vformat(fmt, ap);
     va_end(ap);
     if (msg) {
-        send_all(sock, msg, strlen(msg));
+        client_send(c, msg, strlen(msg));
         free(msg);
     }
 }
@@ -199,7 +281,7 @@ static void learn_words(const char *text) {
     pthread_mutex_unlock(&dict_mutex);
 }
 
-static void send_suggestions(int sock, const char *tag, Suggestion **s, int n) {
+static void send_suggestions(Client *c, const char *tag, Suggestion **s, int n) {
     size_t len = strlen(tag) + 3;
     for (int i = 0; i < n; i++) len += strlen(s[i]->word) + 1;
     char *reply = (char*)malloc(len);
@@ -208,25 +290,25 @@ static void send_suggestions(int sock, const char *tag, Suggestion **s, int n) {
     for (int i = 0; i < n; i++)
         used += (size_t)snprintf(reply + used, len - used, "%s%s", s[i]->word, i < n - 1 ? "," : "");
     snprintf(reply + used, len - used, "\n");
-    send_all(sock, reply, strlen(reply));
+    client_send(c, reply, strlen(reply));
     free(reply);
 }
 
-void handle_autocomplete_request(int client_sock, const char *prefix) {
+void handle_autocomplete_request(Client *c, const char *prefix) {
     int n = 0;
     pthread_mutex_lock(&dict_mutex);
     Suggestion **s = get_autocomplete(prefix, 5, &n);
     pthread_mutex_unlock(&dict_mutex);
-    send_suggestions(client_sock, "SUGGEST", s, n);
+    send_suggestions(c, "SUGGEST", s, n);
     free_suggestions_array(s, n);
 }
 
-void handle_autocorrect_request(int client_sock, const char *word) {
+void handle_autocorrect_request(Client *c, const char *word) {
     int n = 0;
     pthread_mutex_lock(&dict_mutex);
     Suggestion **s = get_autocorrect(word, 2, 3, &n);
     pthread_mutex_unlock(&dict_mutex);
-    send_suggestions(client_sock, "CORRECT", s, n);
+    send_suggestions(c, "CORRECT", s, n);
     free_suggestions_array(s, n);
 }
 
@@ -312,7 +394,7 @@ static void join_document(Client *c, Document *d) {
     c->doc = d;
     c->cursor = 0;
     pthread_mutex_unlock(&clients_mutex);
-    replyf(c->sock, "OPENED %s rev %ld\nDOC %d rev %ld\n%s",
+    replyf(c, "OPENED %s rev %ld\nDOC %d rev %ld\n%s",
            d->name, d->rev, d->buf->line_count, d->rev, text ? text : "");
     if (old != d) broadcast_docf(d, c, "JOIN %s\n", c->user);
     pthread_mutex_unlock(&d->lock);
@@ -392,7 +474,7 @@ static const char *op_name(int type) {
 static void edit_command(Client *c, int type, char *args, const char *usage, long base_rev) {
     int pos;
     if (parse_pos(&args, &pos) < 0) {
-        replyf(c->sock, "ERR usage: %s\n", usage);
+        replyf(c, "ERR usage: %s\n", usage);
         return;
     }
     Document *d = c->doc;
@@ -407,9 +489,9 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
             long cur = d->rev;
             pthread_mutex_unlock(&d->lock);
             if (base_rev > cur)
-                replyf(c->sock, "ERR revision %ld is newer than the document (rev %ld)\n", base_rev, cur);
+                replyf(c, "ERR revision %ld is newer than the document (rev %ld)\n", base_rev, cur);
             else
-                replyf(c->sock, "ERR revision %ld is too old (oldest usable is %ld); send GET to resync\n",
+                replyf(c, "ERR revision %ld is too old (oldest usable is %ld); send GET to resync\n",
                        base_rev, oldest);
             return;
         }
@@ -420,7 +502,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
                 char who[USER_NAME_MAX + 1];
                 snprintf(who, sizeof(who), "%s", done->user);
                 pthread_mutex_unlock(&d->lock);
-                replyf(c->sock, "CONFLICT dropped %s %d @%ld: that line was deleted by %s at rev %ld\n",
+                replyf(c, "CONFLICT dropped %s %d @%ld: that line was deleted by %s at rev %ld\n",
                        op_name(type), orig_pos, base_rev, who, r);
                 return;
             }
@@ -434,7 +516,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
     int limit = d->buf->line_count + (type == INSERT_OP ? 1 : 0);
     if (pos >= limit) {
         pthread_mutex_unlock(&d->lock);
-        replyf(c->sock, "ERR invalid position %d\n", pos);
+        replyf(c, "ERR invalid position %d\n", pos);
         return;
     }
     const char *old_text = (type == INSERT_OP) ? NULL : getLine(d->buf, pos);
@@ -443,7 +525,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
     long rev = storage_record_edit(d->id, c->user, "edit", type, pos, old_text, new_text);
     if (rev < 0) {
         pthread_mutex_unlock(&d->lock);
-        replyf(c->sock, "ERR could not save edit\n");
+        replyf(c, "ERR could not save edit\n");
         return;
     }
     d->rev = rev;
@@ -456,7 +538,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
     pthread_mutex_unlock(&d->lock);
 
     if (overwrote[0])
-        replyf(c->sock, "CONFLICT overwrote line %d @%ld: it was also changed by %s at rev %ld\n",
+        replyf(c, "CONFLICT overwrote line %d @%ld: it was also changed by %s at rev %ld\n",
                pos, base_rev, overwrote, overwrote_rev);
     if (new_text) learn_words(new_text);
 }
@@ -468,7 +550,7 @@ static void undo_redo_command(Client *c, int is_undo) {
     const EditOperation *op = is_undo ? peekUndo(d->buf) : peekRedo(d->buf);
     if (!op) {
         pthread_mutex_unlock(&d->lock);
-        replyf(c->sock, "ERR nothing to %s\n", is_undo ? "undo" : "redo");
+        replyf(c, "ERR nothing to %s\n", is_undo ? "undo" : "redo");
         return;
     }
 
@@ -487,7 +569,7 @@ static void undo_redo_command(Client *c, int is_undo) {
                                    type, op->position, old_text, new_text);
     if (rev < 0) {
         pthread_mutex_unlock(&d->lock);
-        replyf(c->sock, "ERR could not save %s\n", is_undo ? "undo" : "redo");
+        replyf(c, "ERR could not save %s\n", is_undo ? "undo" : "redo");
         return;
     }
     d->rev = rev;
@@ -500,13 +582,13 @@ static void undo_redo_command(Client *c, int is_undo) {
 
 static void open_command(Client *c, const char *name, int mode) {
     if (!valid_name(name, DOC_NAME_MAX)) {
-        replyf(c->sock, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
+        replyf(c, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
         return;
     }
     const char *err = "error";
     Document *d = get_document(name, mode, &err);
     if (!d) {
-        replyf(c->sock, "ERR %s\n", err);
+        replyf(c, "ERR %s\n", err);
         return;
     }
     join_document(c, d);
@@ -515,21 +597,21 @@ static void open_command(Client *c, const char *name, int mode) {
 /* LOGIN <name>: pick a display name. Tells the room about the change. */
 static void login_command(Client *c, const char *name) {
     if (!valid_name(name, USER_NAME_MAX)) {
-        replyf(c->sock, "ERR user names are 1-%d letters, digits, '_', '-' or '.'\n", USER_NAME_MAX);
+        replyf(c, "ERR user names are 1-%d letters, digits, '_', '-' or '.'\n", USER_NAME_MAX);
         return;
     }
     char old[USER_NAME_MAX + 1];
     pthread_mutex_lock(&clients_mutex);
     if (name_in_use(name, c)) {
         pthread_mutex_unlock(&clients_mutex);
-        replyf(c->sock, "ERR name '%s' is already in use\n", name);
+        replyf(c, "ERR name '%s' is already in use\n", name);
         return;
     }
     snprintf(old, sizeof(old), "%s", c->user);
     snprintf(c->user, sizeof(c->user), "%s", name);
     pthread_mutex_unlock(&clients_mutex);
 
-    replyf(c->sock, "WELCOME %s\n", c->user);
+    replyf(c, "WELCOME %s\n", c->user);
     if (strcmp(old, c->user) != 0)
         broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
 }
@@ -553,7 +635,7 @@ static void who_command(Client *c) {
     }
     pthread_mutex_unlock(&clients_mutex);
     if (!rows) return;
-    replyf(c->sock, "USERS %d\n%s", count, rows);
+    replyf(c, "USERS %d\n%s", count, rows);
     free(rows);
 }
 
@@ -561,7 +643,7 @@ static void who_command(Client *c) {
 static void cursor_command(Client *c, char *args) {
     int line;
     if (parse_pos(&args, &line) < 0) {
-        replyf(c->sock, "ERR usage: CURSOR <line>\n");
+        replyf(c, "ERR usage: CURSOR <line>\n");
         return;
     }
     Document *d = c->doc;
@@ -569,7 +651,7 @@ static void cursor_command(Client *c, char *args) {
     int last = d->buf->line_count > 0 ? d->buf->line_count - 1 : 0;
     if (line > last) {
         pthread_mutex_unlock(&d->lock);
-        replyf(c->sock, "ERR invalid line %d\n", line);
+        replyf(c, "ERR invalid line %d\n", line);
         return;
     }
     pthread_mutex_lock(&clients_mutex);
@@ -593,7 +675,7 @@ static int parse_vid(char **p, int *vid) {
 /* SNAP [label]: save the current text as a new version. */
 static void snapshot_command(Client *c, const char *label) {
     if (strlen(label) > LABEL_MAX) {
-        replyf(c->sock, "ERR label too long (max %d characters)\n", LABEL_MAX);
+        replyf(c, "ERR label too long (max %d characters)\n", LABEL_MAX);
         return;
     }
     Document *d = c->doc;
@@ -604,15 +686,15 @@ static void snapshot_command(Client *c, const char *label) {
         broadcast_docf(d, NULL, "SNAPSHOT %s v%d%s%s\n", c->user, vid, *label ? " " : "", label);
     pthread_mutex_unlock(&d->lock);
     free(text);
-    if (vid <= 0) replyf(c->sock, "ERR could not save version\n");
+    if (vid <= 0) replyf(c, "ERR could not save version\n");
 }
 
 /* Load a version's text, replying with an error if it can't. Caller frees. */
 static char *load_version(Client *c, int vid) {
     char *text = NULL;
     int found = storage_get_version(c->doc->id, vid, &text);
-    if (found == 0) replyf(c->sock, "ERR no such version v%d (see VERSIONS)\n", vid);
-    else if (found < 0) replyf(c->sock, "ERR storage error\n");
+    if (found == 0) replyf(c, "ERR no such version v%d (see VERSIONS)\n", vid);
+    else if (found < 0) replyf(c, "ERR storage error\n");
     return found == 1 ? text : NULL;
 }
 
@@ -622,7 +704,7 @@ static char *load_version(Client *c, int vid) {
 static void diff_command(Client *c, char *args) {
     int va, vb = 0;
     if (parse_vid(&args, &va) < 0 || (*args && parse_vid(&args, &vb) < 0) || *args) {
-        replyf(c->sock, "ERR usage: DIFF <version> [version]\n");
+        replyf(c, "ERR usage: DIFF <version> [version]\n");
         return;
     }
     char *ta = load_version(c, va), *tb = NULL;
@@ -639,7 +721,7 @@ static void diff_command(Client *c, char *args) {
     char **a = split_lines(ta, &n), **b = tb ? split_lines(tb, &m) : NULL;
     DiffItem *items = NULL;
     if (!a || !b || diff_lines(a, n, b, m, &items, &count) < 0) {
-        replyf(c->sock, "ERR documents too large to compare\n");
+        replyf(c, "ERR documents too large to compare\n");
     } else {
         size_t size = 64;
         int adds = 0, dels = 0;
@@ -659,7 +741,7 @@ static void diff_command(Client *c, char *args) {
                 else if (items[i].op == DIFF_ADD)
                     len += (size_t)snprintf(out + len, size - len, "+ %d %s\n", items[i].b_index, b[items[i].b_index]);
             }
-            send_all(c->sock, out, len);
+            client_send(c, out, len);
             free(out);
         }
     }
@@ -678,7 +760,7 @@ static void diff_command(Client *c, char *args) {
 static void restore_command(Client *c, char *args) {
     int vid;
     if (parse_vid(&args, &vid) < 0 || *args) {
-        replyf(c->sock, "ERR usage: RESTORE <version>\n");
+        replyf(c, "ERR usage: RESTORE <version>\n");
         return;
     }
     char *target = load_version(c, vid);
@@ -734,7 +816,7 @@ static void restore_command(Client *c, char *args) {
                            c->user, vid, d->rev);
     }
     pthread_mutex_unlock(&d->lock);
-    if (!ok) replyf(c->sock, "ERR could not restore v%d\n", vid);
+    if (!ok) replyf(c, "ERR could not restore v%d\n", vid);
 
     free(edits);
     free(items);
@@ -744,12 +826,12 @@ static void restore_command(Client *c, char *args) {
     free(target);
 }
 
-static void reply_owned(int sock, char *text) {
+static void reply_owned(Client *c, char *text) {
     if (!text) {
-        replyf(sock, "ERR storage error\n");
+        replyf(c, "ERR storage error\n");
         return;
     }
-    send_all(sock, text, strlen(text));
+    client_send(c, text, strlen(text));
     free(text);
 }
 
@@ -758,7 +840,6 @@ static void handle_command(Client *c, char *line) {
     if (L && line[L - 1] == '\r') line[--L] = '\0';  /* tolerate CRLF (telnet, nc -C) */
     if (L == 0) return;
 
-    int sock = c->sock;
     Document *d = c->doc;   /* only this client's own thread changes c->doc */
     char *args;
 
@@ -769,7 +850,7 @@ static void handle_command(Client *c, char *line) {
         int r;
         if (!isdigit((unsigned char)*p) || parse_pos(&p, &r) < 0 || p[-1] != ' ' ||
             !(match_cmd(p, "INS") || match_cmd(p, "DEL") || match_cmd(p, "UPD"))) {
-            replyf(sock, "ERR usage: @<rev> INS|DEL|UPD ...\n");
+            replyf(c, "ERR usage: @<rev> INS|DEL|UPD ...\n");
             return;
         }
         base_rev = r;
@@ -783,22 +864,22 @@ static void handle_command(Client *c, char *line) {
     else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);
     else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
-    else if (strcmp(line, "LIST") == 0)       reply_owned(sock, storage_list_docs());
+    else if (strcmp(line, "LIST") == 0)       reply_owned(c, storage_list_docs());
     else if ((args = match_cmd(line, "LOGIN")))  login_command(c, args);
     else if (strcmp(line, "WHO") == 0)        who_command(c);
     else if ((args = match_cmd(line, "CURSOR"))) cursor_command(c, args);
-    else if (strcmp(line, "BLAME") == 0)      reply_owned(sock, storage_blame(d->id));
+    else if (strcmp(line, "BLAME") == 0)      reply_owned(c, storage_blame(d->id));
     else if ((args = match_cmd(line, "HISTORY"))) {
         int n = 10;
         if (*args && (parse_pos(&args, &n) < 0 || n < 1)) {
-            replyf(sock, "ERR usage: HISTORY [count]\n");
+            replyf(c, "ERR usage: HISTORY [count]\n");
             return;
         }
         if (n > 100) n = 100;
-        reply_owned(sock, storage_history(d->id, n));
+        reply_owned(c, storage_history(d->id, n));
     }
     else if ((args = match_cmd(line, "SNAP")))    snapshot_command(c, args);
-    else if (strcmp(line, "VERSIONS") == 0)       reply_owned(sock, storage_versions(d->id));
+    else if (strcmp(line, "VERSIONS") == 0)       reply_owned(c, storage_versions(d->id));
     else if ((args = match_cmd(line, "DIFF")))    diff_command(c, args);
     else if ((args = match_cmd(line, "RESTORE"))) restore_command(c, args);
     else if (strcmp(line, "GET") == 0) {
@@ -806,7 +887,7 @@ static void handle_command(Client *c, char *line) {
          * match, and no APPLY can arrive in the middle of it or before it. */
         pthread_mutex_lock(&d->lock);
         char *text = buffer_to_string(d->buf);
-        replyf(sock, "DOC %d rev %ld\n%s", d->buf->line_count, d->rev, text ? text : "");
+        replyf(c, "DOC %d rev %ld\n%s", d->buf->line_count, d->rev, text ? text : "");
         pthread_mutex_unlock(&d->lock);
         free(text);
     }
@@ -817,27 +898,47 @@ static void handle_command(Client *c, char *line) {
         pthread_mutex_unlock(&d->lock);
         fflush(stdout);
     }
-    else if ((args = match_cmd(line, "AUTOCOMPLETE"))) handle_autocomplete_request(sock, args);
-    else if ((args = match_cmd(line, "AUTOCORRECT")))  handle_autocorrect_request(sock, args);
-    else replyf(sock, "ERR unknown command\n");
+    else if ((args = match_cmd(line, "AUTOCOMPLETE"))) handle_autocomplete_request(c, args);
+    else if ((args = match_cmd(line, "AUTOCORRECT")))  handle_autocorrect_request(c, args);
+    else replyf(c, "ERR unknown command\n");
 }
 
 /* ---------- connections ---------- */
+
+/* Stop c's writer (after it sends what is already queued) and free c.
+ * c must already be off the client list. */
+static void finish_client(Client *c, int writer_started) {
+    pthread_mutex_lock(&c->out_lock);
+    c->out_closed = 1;
+    pthread_cond_signal(&c->out_cond);
+    pthread_mutex_unlock(&c->out_lock);
+    if (writer_started) pthread_join(c->writer, NULL);
+    close(c->sock);
+    destroy_client(c);
+}
 
 static void *client_thread(void *arg) {
     Client *c = (Client*)arg;
     int sock = c->sock;
 
+    int rc = pthread_create(&c->writer, NULL, writer_thread, c);
+    if (rc) {
+        fprintf(stderr, "[SERVER] Could not start writer thread: %s\n", strerror(rc));
+        remove_client(c);
+        finish_client(c, 0);
+        return NULL;
+    }
+
     /* Everyone starts in the default document. */
     const char *err = "error";
     Document *d = get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, &err);
     if (!d) {
-        replyf(sock, "ERR %s\n", err);
+        replyf(c, "ERR %s\n", err);
         remove_client(c);
-        close(sock);
+        finish_client(c, 1);
         return NULL;
     }
-    replyf(sock, "WELCOME %s\n", c->user);
+    replyf(c, "WELCOME %s\n", c->user);
     join_document(c, d);
 
     /* TCP is a byte stream: one recv() can hold half a command or several.
@@ -861,7 +962,7 @@ static void *client_thread(void *arg) {
         len -= start;
 
         if (len == sizeof(acc) - 1) {   /* buffer full and still no newline */
-            if (!skipping) replyf(sock, "ERR line too long (max %d bytes)\n", BUFSIZE - 2);
+            if (!skipping) replyf(c, "ERR line too long (max %d bytes)\n", BUFSIZE - 2);
             skipping = 1;
             len = 0;
         }
@@ -869,7 +970,7 @@ static void *client_thread(void *arg) {
 
     broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
     remove_client(c);
-    close(sock);
+    finish_client(c, 1);
     return NULL;
 }
 
@@ -959,7 +1060,8 @@ int main(int argc, char **argv) {
 
         Client *c = add_client(csock, peer);
         if (!c) {
-            replyf(csock, "ERR server full\n");
+            const char *full = "ERR server full\n";
+            send_all(csock, full, strlen(full));
             close(csock);
             continue;
         }
@@ -973,7 +1075,7 @@ int main(int argc, char **argv) {
         if (rc) {
             fprintf(stderr, "[SERVER] Could not start client thread: %s\n", strerror(rc));
             remove_client(c);
-            close(csock);
+            finish_client(c, 0);
             continue;
         }
         pthread_detach(tid);
