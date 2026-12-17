@@ -17,7 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install SQLite and ncurses
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libncurses-dev
+        # Retry downloads: Ubuntu's package mirrors occasionally fail for a moment.
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y libsqlite3-dev libncurses-dev
       - name: Let ThreadSanitizer map its memory
         # Newer kernels randomise addresses more than TSan's fixed layout allows.
         if: matrix.target == 'test-tsan'
