@@ -67,7 +67,9 @@ start()
 a=Conn("alice"); b=Conn("bob")
 for t in ("zero","one","two"): a.cmd("INS %d %s" % (["zero","one","two"].index(t), t))
 r0,lines=a.get(); check("GET has rev", r0==3 and lines==["zero","one","two"], (r0,lines))
-check("APPLY carries rev", any(l=="APPLY 3 alice INS 2 two" for l in b.lines), b.lines[-5:])
+try: b.wait_for(lambda l: l=="APPLY 3 alice INS 2 two", timeout=10); got=True
+except TimeoutError: got=False
+check("APPLY carries rev", got, b.lines[-5:])
 
 # README example: Bob deletes line 0; Alice still on rev 3 updates line 2 -> becomes line 1
 b.cmd("DEL 0")
@@ -105,7 +107,10 @@ check("CINS acknowledged with line and column", "ACK 2 CINS 0 5" in r, r)
 r=c1.cmd("@1 CINS 0 11 !")                                    # rev 3: end of line as of rev 1
 check("typing at the end of a line someone changed lands at the new end",
       "ACK 3 CINS 0 12" in r and c1.get()[1]==["hello, world!"], (r, c1.get()))
-check("others get APPLY with line, column and text", "APPLY 3 carol CINS 0 12 !" in c2.lines, c2.lines[-3:])
+# dave's APPLY travels on his own connection: it may arrive after carol's ACK.
+try: c2.wait_for(lambda l: l=="APPLY 3 carol CINS 0 12 !", timeout=10); got=True
+except TimeoutError: got=False
+check("others get APPLY with line, column and text", got, c2.lines[-3:])
 c2.cmd("@3 CDEL 0 5")                                         # rev 4: delete the comma
 r=c1.cmd("@3 CDEL 0 5")
 check("deleting a character someone already deleted is dropped",
@@ -161,7 +166,8 @@ def actor(k, c):
         reply,_=c.wait_for(lambda l: l.startswith(f"CONFLICT dropped") or l.startswith("ACK "))
         with rl: results.append((k, rev, op, reply))
 ts=[threading.Thread(target=actor,args=(k,c)) for k,c in enumerate(actors)]
-[t.start() for t in ts]; [t.join() for t in ts]; time.sleep(.5)
+[t.start() for t in ts]; [t.join() for t in ts]
+mon.get()   # its reply comes after every APPLY sent to the monitor before it
 
 # rebuild every revision from the monitor's APPLY stream, giving each line an identity
 applies=[l for l in mon.lines if l.startswith("APPLY ")]
