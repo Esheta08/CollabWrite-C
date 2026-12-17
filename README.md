@@ -25,6 +25,27 @@ make asan       # build with AddressSanitizer (finds memory bugs)
 make clean
 ```
 
+## Tests
+
+```bash
+make test        # build, then run every test (about 4 minutes)
+make test-tsan   # the same on a ThreadSanitizer build
+make test-asan   # the same on an AddressSanitizer build
+python3 tests/run_tests.py editor revisions   # only tests whose name contains a word
+```
+
+`tests/unit` holds C tests of the line diff, the OT rules (200,000 random cases checked
+against line identities) and the editor's sync module (random interleavings of four editors and
+a simulated server, which must all end with the same text). `tests/integration` holds Python
+scripts that start a real server on port 12345 with a database in a temporary folder:
+documents and storage, users and presence, versions, revisions and conflicts, a client that
+stops reading, six sync bots editing at once, and the full-screen editor driven through a
+pseudo-terminal. Each test also fails if the server's log has a sanitizer report.
+
+The tests need Python 3 and a free port 12345, so stop any server you are running first.
+GitHub Actions (`.github/workflows/tests.yml`) runs all three variants on Linux and
+`make test` on macOS for every push and pull request.
+
 ## Run
 
 Run both from the project root so they find `SourceCode/words.txt`.

@@ -1,0 +1,5 @@
+# LeakSanitizer (Linux ASan builds): memory ncurses keeps for the life of the
+# program is not ours to free.
+leak:libncurses
+leak:libncursesw
+leak:libtinfo

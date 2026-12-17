@@ -1,0 +1,175 @@
+"""Revisions and conflicting edits (@rev, simplified OT): ACK, CONFLICT, concurrent actors, restart."""
+from common import *
+import socket, subprocess, time, sys, signal, sqlite3, os, threading, random, shutil, re
+DB=SP+"/o.db"
+def rmdb(p):
+    for f in (p, p+"-wal", p+"-shm"):
+        if os.path.exists(f): os.remove(f)
+rmdb(DB); shutil.copy("SourceCode/words.txt", SP+"/dict.txt")
+srv=None; logs=[]
+def start():
+    global srv
+    srv=subprocess.Popen([SERVER,"-d",DB,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    for _ in range(100):
+        try: socket.create_connection(("127.0.0.1",12345)).close(); time.sleep(.2); return
+        except OSError: time.sleep(.1)
+def stop():
+    srv.send_signal(signal.SIGINT); out,_=srv.communicate(timeout=10); logs.append(out); return out
+
+class Conn:
+    """Line-oriented connection; a background thread keeps reading so the
+    server never blocks on us."""
+    def __init__(self, name=None):
+        self.s=socket.create_connection(("127.0.0.1",12345)); self.lines=[]; self.cv=threading.Condition(); self.pos=0
+        threading.Thread(target=self._reader, daemon=True).start()
+        if name: self.cmd(f"LOGIN {name}")
+    def _reader(self):
+        buf=""
+        while True:
+            try: d=self.s.recv(1<<16)
+            except OSError: return
+            if not d: return
+            buf+=d.decode()
+            with self.cv:
+                while "\n" in buf:
+                    l,buf=buf.split("\n",1); self.lines.append(l)
+                self.cv.notify_all()
+    def wait_for(self, pred, timeout=10):
+        end=time.time()+timeout
+        with self.cv:
+            while True:
+                while self.pos < len(self.lines):
+                    l=self.lines[self.pos]; self.pos+=1
+                    if pred(l): return l, self.pos-1
+                if not self.cv.wait(max(0,end-time.time())) and time.time()>=end: raise TimeoutError
+    def send(self, line): self.s.sendall((line+"\n").encode())
+    def cmd(self, line):
+        """Reply lines of one command (up to the marker command's reply)."""
+        with self.cv: start=len(self.lines); self.pos=len(self.lines)
+        self.send(line); self.send("CURSOR x")
+        _, i = self.wait_for(lambda l: l=="ERR usage: CURSOR <line>")
+        return self.lines[start:i]
+    def get(self):
+        with self.cv: self.pos=len(self.lines)
+        self.send("GET")
+        hdr, i = self.wait_for(lambda l: l.startswith("DOC "))
+        n, rev = int(hdr.split()[1]), int(hdr.split()[3])
+        end=time.time()+10
+        while True:
+            with self.cv:
+                if len(self.lines) >= i+1+n: return rev, self.lines[i+1:i+1+n]
+            time.sleep(.005)
+            if time.time()>end: raise TimeoutError
+    def close(self): self.s.close()
+
+
+start()
+a=Conn("alice"); b=Conn("bob")
+for t in ("zero","one","two"): a.cmd("INS %d %s" % (["zero","one","two"].index(t), t))
+r0,lines=a.get(); check("GET has rev", r0==3 and lines==["zero","one","two"], (r0,lines))
+check("APPLY carries rev", any(l=="APPLY 3 alice INS 2 two" for l in b.lines), b.lines[-5:])
+
+# README example: Bob deletes line 0; Alice still on rev 3 updates line 2 -> becomes line 1
+b.cmd("DEL 0")
+r=a.cmd(f"@{r0} UPD 2 hello"); check("stale UPD shifted up (sender gets ACK, not its own APPLY)", "ACK 5 UPD 1" in r and not any(l.startswith("APPLY 5") for l in r), r)
+check("text after shift", a.get()[1]==["one","hello"])
+# drop: bob deletes 'one' (line 0); alice at rev 5 tries to update line 0
+r5=5; b.cmd("DEL 0")
+r=a.cmd(f"@{r5} UPD 0 lost"); check("UPD of deleted line dropped", any(l.startswith("CONFLICT dropped UPD 0 @5: that line was deleted by bob at rev 6") for l in r), r)
+r=a.cmd(f"@{r5} DEL 0"); check("DEL of deleted line dropped", any(l.startswith("CONFLICT dropped DEL 0") for l in r), r)
+check("dropped edits changed nothing", a.get()==(6,["hello"]))
+# overwrite: both update line 0 from rev 6
+b.cmd("@6 UPD 0 bob-text"); r=a.cmd("@6 UPD 0 alice-text")
+check("concurrent UPD: later wins, reported", any(l.startswith("CONFLICT overwrote line 0 @6: it was also changed by bob at rev 7") for l in r) and a.get()[1]==["alice-text"], r)
+# insert tie: both insert at line 0 from rev 8
+b.cmd("@8 INS 0 B"); a.cmd("@8 INS 0 A")
+check("concurrent INS at same line: both kept", a.get()[1]==["B","A","alice-text"], a.get())
+# errors
+cur=a.get()[0]
+check("future rev refused", any("is newer than the document" in l for l in a.cmd(f"@{cur+5} INS 0 x")))
+for bad in ("@x INS 0 y","@3 GET","@ INS 0 y","@3INS 0 y"):
+    if not any(l.startswith("ERR usage: @<rev>") for l in a.cmd(bad)): check("bad @ syntax "+bad, False, a.cmd(bad))
+check("position still validated after adjusting", any(l.startswith("CONFLICT dropped DEL 99") and "invalid position" in l for l in a.cmd(f"@{cur} DEL 99")))
+# window: 1030 more changes make rev `cur` too old
+for i in range(1030): a.send("UPD 0 w%d" % i)
+a.cmd("GET")
+r=a.cmd(f"@{cur} UPD 0 old"); check("revision outside window refused", any("too old" in l and "send GET to resync" in l for l in r), r)
+a.close(); b.close()
+
+# ---- end-to-end intent check with concurrent stale edits ----
+mon=Conn("monitor"); time.sleep(.2)
+mon.cmd("NEW ot"); r=None
+start_rev, start_lines = 0, []
+for i in range(10): mon.cmd(f"INS {i} init{i}")
+start_rev, start_lines = mon.get()
+ids=iter(range(1,10**6)); state={start_rev:[(next(ids),t) for t in start_lines]}
+actors=[Conn(f"u{k}") for k in range(4)]
+for c in actors: c.cmd("OPEN ot")
+results=[]; rl=threading.Lock()
+def actor(k, c):
+    rnd=random.Random(k)
+    for j in range(60):
+        rev, lines = c.get()
+        time.sleep(rnd.random()*0.03)          # others keep editing meanwhile: our view goes stale
+        n=len(lines); x=rnd.random()
+        if n==0 or x<.4:
+            i=rnd.randint(0,n); text=f"i{k}-{j}"; line=f"@{rev} INS {i} {text}"; op=("INS",i,text)
+        elif x<.65:
+            i=rnd.randrange(n); line=f"@{rev} DEL {i}"; op=("DEL",i,None)
+        else:
+            i=rnd.randrange(n); text=f"u{k}-{j}"; line=f"@{rev} UPD {i} {text}"; op=("UPD",i,text)
+        with c.cv: c.pos=len(c.lines)
+        c.send(line)
+        reply,_=c.wait_for(lambda l: l.startswith(f"CONFLICT dropped") or l.startswith("ACK "))
+        with rl: results.append((k, rev, op, reply))
+ts=[threading.Thread(target=actor,args=(k,c)) for k,c in enumerate(actors)]
+[t.start() for t in ts]; [t.join() for t in ts]; time.sleep(.5)
+
+# rebuild every revision from the monitor's APPLY stream, giving each line an identity
+applies=[l for l in mon.lines if l.startswith("APPLY ")]
+applies=[l for l in applies if int(l.split()[1])>start_rev]
+consecutive=[int(l.split()[1]) for l in applies]==list(range(start_rev+1,start_rev+1+len(applies)))
+check("APPLY revisions arrive in order with no gaps", consecutive)
+for l in applies:
+    p=l.split(" ",5); rev=int(p[1]); op=p[3]; pos=int(p[4]); text=p[5] if len(p)>5 else None
+    s=list(state[rev-1])
+    if op=="INS": s.insert(pos,(next(ids),text))
+    elif op=="DEL": del s[pos]
+    else: s[pos]=(s[pos][0],text)
+    state[rev]=s
+final_rev=max(state)
+bad=[]; drops=0; shifted=0
+for k, base, (op,i,text), reply in results:
+    base_state=state[base]
+    if reply.startswith("CONFLICT dropped"):
+        drops+=1
+        at=int(reply.rsplit("rev ",1)[1]); target=base_state[i][0]
+        if op=="INS" or not (target in [x[0] for x in state[at-1]] and target not in [x[0] for x in state[at]]):
+            bad.append(("bad drop",k,base,op,i,reply))
+        continue
+    p=reply.split(" "); rev=int(p[1]); pos=int(p[3])   # ACK <rev> <op> <pos>
+    if pos!=i: shifted+=1
+    before=state[rev-1]
+    if op in ("DEL","UPD"):
+        if before[pos][0]!=base_state[i][0]: bad.append(("wrong line",k,base,op,i,reply))
+    else:
+        after=[x[0] for x in state[rev]]; me=after[pos]
+        above={x[0] for x in base_state[:i]}; below={x[0] for x in base_state[i:]}
+        for idx,x in enumerate(after):
+            if (x in above and idx>pos) or (x in below and idx<pos): bad.append(("insert order",k,base,i,reply)); break
+check(f"{len(results)} stale edits from 4 users: every one hit its intended line ({shifted} adjusted, {drops} dropped)", not bad and len(results)==240 and shifted>20, bad[:3])
+rev_now, text_now = mon.get()
+check("monitor's rebuilt text == server text", rev_now==final_rev and [t for _,t in state[final_rev]]==text_now)
+con=sqlite3.connect(DB); rows=[t for (t,) in con.execute("SELECT text FROM lines l JOIN documents d ON d.id=l.doc_id WHERE d.name='ot' ORDER BY line_no")]; con.close()
+check("database == server text", rows==text_now)
+for c in actors+[mon]: c.close()
+stop()
+
+# after a restart, revisions from before it can't be adjusted
+start(); c=Conn("zed"); c.cmd("OPEN ot"); rev,_=c.get()
+r=c.cmd(f"@{rev-1} INS 0 x"); check("pre-restart revision refused after restart", any("too old" in l for l in r), r)
+r=c.cmd(f"@{rev} INS 0 x"); check("current revision accepted after restart", any(l == f"ACK {rev+1} INS 0" for l in r), r)
+c.close(); stop()
+all_logs="".join(logs)
+check("no sanitizer or storage errors", "Sanitizer" not in all_logs and "[STORAGE] " not in all_logs, all_logs[all_logs.find("WARNING"):][:1500])
+finish()

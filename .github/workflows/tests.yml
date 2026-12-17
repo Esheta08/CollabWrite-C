@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux (make ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [test, test-tsan, test-asan]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQLite and ncurses
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libncurses-dev
+      - name: Let ThreadSanitizer map its memory
+        # Newer kernels randomise addresses more than TSan's fixed layout allows.
+        if: matrix.target == 'test-tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: make ${{ matrix.target }}
+        run: make ${{ matrix.target }}
+
+  macos:
+    name: macOS (make test)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: make test
+        run: make test
