@@ -20,14 +20,15 @@
  * sync_handle_line(), send what sync_take_outgoing() returns.
  */
 
-#include "editoperation.h"   /* INSERT_OP, DELETE_OP, UPDATE_OP */
+#include "ot.h"              /* INSERT_OP ... CHAR_DELETE_OP */
 
 #define SYNC_NOOP (-1)       /* an edit cancelled by someone else's change */
 
 typedef struct {
-    int type;                /* INSERT_OP, DELETE_OP, UPDATE_OP or SYNC_NOOP */
-    int pos;
-    char *text;              /* INS/UPD only */
+    int type;                /* INSERT_OP ... CHAR_DELETE_OP, or SYNC_NOOP */
+    int pos;                 /* line */
+    int col;                 /* CINS/CDEL: column */
+    char *text;              /* INS/UPD: the line; CINS: the inserted text */
 } SyncOp;
 
 typedef struct {
@@ -56,8 +57,18 @@ void sync_free(DocSync *s);
 void sync_load(DocSync *s, long rev, char **lines, int n);
 
 /* Apply a local edit and queue it for the server. Edits to the same line are
- * combined while they wait. Returns 0, or -1 if the position is invalid. */
+ * combined while they wait. Each returns 0, or -1 if the position is invalid
+ * (or no document is loaded yet). */
+
+/* A whole-line edit: INSERT_OP, DELETE_OP or UPDATE_OP (text NULL for DELETE_OP). */
 int sync_local(DocSync *s, int type, int pos, const char *text);
+
+/* Insert text into line `line` at column `col`. Others typing on the same
+ * line at the same time keep their changes too. */
+int sync_insert_text(DocSync *s, int line, int col, const char *text);
+
+/* Delete the character at column `col` of line `line`. */
+int sync_delete_char(DocSync *s, int line, int col);
 
 /* If nothing is in flight and something is queued, start sending the next
  * edit: returns a malloc'd "@rev ...\n" line for the server (caller frees and
@@ -85,6 +96,7 @@ typedef struct {
     SyncEventKind kind;
     int type, pos;       /* SYNC_EV_REMOTE: the change as made to the local copy
                             (type SYNC_NOOP if it turned out to change nothing) */
+    int col, len;        /* for CINS/CDEL: column, and CINS's number of characters */
     const char *user;    /* SYNC_EV_REMOTE: who made it (points into the line) */
 } SyncEvent;
 

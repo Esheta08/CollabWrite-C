@@ -15,8 +15,9 @@
 #define OT_WINDOW 1024
 
 typedef struct {
-    int type;                       /* INSERT_OP, DELETE_OP or UPDATE_OP */
-    int pos;
+    int type;                       /* INSERT_OP ... CHAR_DELETE_OP (see ot.h) */
+    int pos;                        /* line */
+    int col, len;                   /* CINS/CDEL: column; CINS: characters inserted */
     char user[USER_NAME_MAX + 1];
 } OpRecord;
 #define DEFAULT_DOC "default"

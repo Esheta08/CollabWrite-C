@@ -180,17 +180,13 @@ static void request_suggestions(void) {
 static void insert_text(const char *s) {
     if (!doc.loaded || doc.load_next_doc) return;
     ensure_line();
-    const char *l = line_at(cy);
-    size_t len = strlen(l), add = strlen(s);
+    size_t len = strlen(line_at(cy)), add = strlen(s);
     if (len + add > MAX_LINE) {
         set_status("Line too long");
         return;
     }
-    char buf[MAX_LINE + 1];
-    memcpy(buf, l, (size_t)cx);
-    memcpy(buf + cx, s, add);
-    memcpy(buf + cx + add, l + cx, len - (size_t)cx + 1);
-    set_line(cy, buf);
+    /* A character edit: others typing on this line keep their changes too. */
+    if (sync_insert_text(&doc, cy, cx, s) < 0) return;
     cx += (int)add;
     request_suggestions();
 }
@@ -232,12 +228,10 @@ static void key_backspace(void) {
     if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
     const char *l = line_at(cy);
     if (cx > 0) {
-        char buf[MAX_LINE + 1];
-        snprintf(buf, sizeof(buf), "%.*s%s", cx - 1, l, l + cx);
-        set_line(cy, buf);
-        cx--;
+        if (sync_delete_char(&doc, cy, cx - 1) == 0) cx--;
         request_suggestions();
     } else if (cy > 0) {
+        /* Joining two lines is still a whole-line change. */
         const char *prev = line_at(cy - 1);
         size_t plen = strlen(prev);
         if (plen + strlen(l) > MAX_LINE) return;
@@ -256,8 +250,7 @@ static void key_delete(void) {
     int len = (int)strlen(l);
     char buf[MAX_LINE + 1];
     if (cx < len) {
-        snprintf(buf, sizeof(buf), "%.*s%s", cx, l, l + cx + 1);
-        set_line(cy, buf);
+        sync_delete_char(&doc, cy, cx);
     } else if (cy + 1 < doc.n) {
         if (strlen(l) + strlen(line_at(cy + 1)) > MAX_LINE) return;
         snprintf(buf, sizeof(buf), "%s%s", l, line_at(cy + 1));
@@ -337,6 +330,11 @@ static void handle_server_line(char *raw) {
             return;
         case SYNC_EV_REMOTE:
             if (ev.type != SYNC_NOOP) {
+                /* Someone typed or deleted before our cursor on our line: stay
+                 * on the same character. (Text inserted right at the cursor
+                 * goes before it, as the server orders it before ours.) */
+                if (ev.pos == cy && ev.type == CHAR_INSERT_OP && ev.col <= cx) cx += ev.len;
+                if (ev.pos == cy && ev.type == CHAR_DELETE_OP && ev.col < cx) cx--;
                 cy = shift_line(cy, ev.type, ev.pos);
                 for (int i = 0; i < nusers; i++) users[i].line = shift_line(users[i].line, ev.type, ev.pos);
                 if (ev.user) set_user(ev.user, ev.pos);

@@ -46,16 +46,50 @@ static void lines_update(DocSync *s, int pos, const char *text) {
     s->lines[pos] = xstrdup(text);
 }
 
-static int valid_pos(const DocSync *s, int type, int pos) {
-    return pos >= 0 && pos < s->n + (type == INSERT_OP ? 1 : 0);
+static int is_char_op(int type) {
+    return type == CHAR_INSERT_OP || type == CHAR_DELETE_OP;
 }
 
-static void apply(DocSync *s, int type, int pos, const char *text) {
+static int valid_op(const DocSync *s, int type, int pos, int col) {
+    if (pos < 0 || pos >= s->n + (type == INSERT_OP ? 1 : 0)) return 0;
+    if (!is_char_op(type)) return 1;
+    int len = (int)strlen(s->lines[pos]);
+    return col >= 0 && (type == CHAR_INSERT_OP ? col <= len : col < len);
+}
+
+/* text with ins inserted at column col, or with the character at col removed (ins NULL). */
+static char *splice(const char *text, int col, const char *ins) {
+    size_t len = strlen(text), add = ins ? strlen(ins) : 0;
+    char *out = xrealloc(NULL, len + add + 1);
+    memcpy(out, text, (size_t)col);
+    if (ins) {
+        memcpy(out + col, ins, add);
+        memcpy(out + col + add, text + col, len - (size_t)col + 1);
+    } else {
+        memcpy(out + col, text + col + 1, len - (size_t)col);
+    }
+    return out;
+}
+
+/* Apply an edit that valid_op() accepted. */
+static void apply(DocSync *s, int type, int pos, int col, const char *text) {
     switch (type) {
         case INSERT_OP: lines_insert(s, pos, text); break;
         case DELETE_OP: lines_delete(s, pos); break;
         case UPDATE_OP: lines_update(s, pos, text); break;
+        case CHAR_INSERT_OP:
+        case CHAR_DELETE_OP: {
+            char *line = splice(s->lines[pos], col, type == CHAR_INSERT_OP ? text : NULL);
+            free(s->lines[pos]);
+            s->lines[pos] = line;
+            break;
+        }
     }
+}
+
+static OtOp as_ot(int type, int pos, int col, const char *text) {
+    OtOp op = { type, pos, col, type == CHAR_INSERT_OP ? (int)strlen(text) : 0 };
+    return op;
 }
 
 static void free_op(SyncOp *op) {
@@ -112,20 +146,58 @@ int sync_busy(const DocSync *s) {
 
 /* ---------- local edits ---------- */
 
-int sync_local(DocSync *s, int type, int pos, const char *text) {
-    if (!s->loaded || s->load_next_doc || !valid_pos(s, type, pos)) return -1;
-    apply(s, type, pos, text);
+/*
+ * Waiting edits are combined with the last one when that gives the same text:
+ * typing a word becomes one message, not one per letter. Only the last queued
+ * edit is changed, never one already sent.
+ */
+static int combine_with_last(DocSync *s, int type, int pos, int col, const char *text) {
+    if (s->npending == 0) return 0;
+    SyncOp *last = &s->pending[s->npending - 1];
+    if (last->pos != pos) return 0;
 
-    /* While waiting to be sent, a later change to the same line replaces the
-     * earlier one: typing a word becomes one UPD, not one per letter. */
-    if (type == UPDATE_OP && s->npending > 0) {
-        SyncOp *last = &s->pending[s->npending - 1];
-        if (last->pos == pos && (last->type == UPDATE_OP || last->type == INSERT_OP)) {
+    /* A whole line still waiting to be sent (INS or UPD): edit its text. */
+    if (last->type == INSERT_OP || last->type == UPDATE_OP) {
+        char *t;
+        if (type == UPDATE_OP) t = xstrdup(text);
+        else if (type == CHAR_INSERT_OP) t = splice(last->text, col, text);
+        else if (type == CHAR_DELETE_OP) t = splice(last->text, col, NULL);
+        else return 0;
+        free(last->text);
+        last->text = t;
+        return 1;
+    }
+
+    /* Text still waiting to be inserted: type into it, or delete from it. */
+    if (last->type == CHAR_INSERT_OP) {
+        int start = last->col, len = (int)strlen(last->text);
+        if (type == CHAR_INSERT_OP && col >= start && col <= start + len) {
+            char *t = splice(last->text, col - start, text);
             free(last->text);
-            last->text = xstrdup(text);
-            return 0;
+            last->text = t;
+            return 1;
+        }
+        if (type == CHAR_DELETE_OP && col >= start && col < start + len) {
+            if (len == 1) {                 /* nothing left to insert */
+                free_op(last);
+                s->npending--;
+            } else {
+                char *t = splice(last->text, col - start, NULL);
+                free(last->text);
+                last->text = t;
+            }
+            return 1;
         }
     }
+    return 0;
+}
+
+static int local_edit(DocSync *s, int type, int pos, int col, const char *text) {
+    if (!s->loaded || s->load_next_doc || !valid_op(s, type, pos, col)) return -1;
+    if (type == CHAR_INSERT_OP && (!text || !*text)) return -1;
+    apply(s, type, pos, col, text);
+    if (combine_with_last(s, type, pos, col, text)) return 0;
+
     if (s->npending == s->cap_pending) {
         s->cap_pending = s->cap_pending ? s->cap_pending * 2 : 16;
         s->pending = xrealloc(s->pending, sizeof(SyncOp) * (size_t)s->cap_pending);
@@ -133,8 +205,22 @@ int sync_local(DocSync *s, int type, int pos, const char *text) {
     SyncOp *op = &s->pending[s->npending++];
     op->type = type;
     op->pos = pos;
-    op->text = (type == DELETE_OP) ? NULL : xstrdup(text);
+    op->col = col;
+    op->text = (type == DELETE_OP || type == CHAR_DELETE_OP) ? NULL : xstrdup(text);
     return 0;
+}
+
+int sync_local(DocSync *s, int type, int pos, const char *text) {
+    if (is_char_op(type)) return -1;
+    return local_edit(s, type, pos, 0, text);
+}
+
+int sync_insert_text(DocSync *s, int line, int col, const char *text) {
+    return local_edit(s, CHAR_INSERT_OP, line, col, text);
+}
+
+int sync_delete_char(DocSync *s, int line, int col) {
+    return local_edit(s, CHAR_DELETE_OP, line, col, NULL);
 }
 
 char *sync_take_outgoing(DocSync *s) {
@@ -145,73 +231,48 @@ char *sync_take_outgoing(DocSync *s) {
     s->npending--;
 
     const SyncOp *op = &s->inflight;
-    const char *name = op->type == INSERT_OP ? "INS" : op->type == DELETE_OP ? "DEL" : "UPD";
     const char *text = op->text ? op->text : "";
     size_t size = strlen(text) + 64;
-    char *msg = malloc(size);
-    if (!msg) return NULL;
-    if (op->type == DELETE_OP) snprintf(msg, size, "@%ld %s %d\n", s->rev, name, op->pos);
-    else snprintf(msg, size, "@%ld %s %d %s\n", s->rev, name, op->pos, text);
+    char *msg = xrealloc(NULL, size);
+    switch (op->type) {
+        case INSERT_OP: snprintf(msg, size, "@%ld INS %d %s\n", s->rev, op->pos, text); break;
+        case DELETE_OP: snprintf(msg, size, "@%ld DEL %d\n", s->rev, op->pos); break;
+        case UPDATE_OP: snprintf(msg, size, "@%ld UPD %d %s\n", s->rev, op->pos, text); break;
+        case CHAR_INSERT_OP: snprintf(msg, size, "@%ld CINS %d %d %s\n", s->rev, op->pos, op->col, text); break;
+        default: snprintf(msg, size, "@%ld CDEL %d %d\n", s->rev, op->pos, op->col); break;
+    }
     return msg;
 }
 
 /* ---------- changes from other users ---------- */
 
 /*
- * The server applied remote change R before our local edit L, but our copy
- * already has L. Adjust R so that applying it after L gives the same text the
- * server ends up with when it adjusts L after R (ot_transform). This mirrors
- * ot.h rule by rule; a cancelled R becomes SYNC_NOOP.
+ * The server applied remote change R before our in-flight and queued edits,
+ * but our copy already has them. Adjust R past each of them in order
+ * (ot_transform_remote), and adjust each of them as the server will when it
+ * applies them after R (ot_transform_op): the same rules, so every copy ends
+ * up with the same text. Returns 0, or -1 if the change doesn't fit the local
+ * copy (out of step).
  */
-static void remote_after_local(int *rtype, int *rpos, int ltype, int lpos) {
-    int q = *rpos;
-    switch (*rtype) {
-        case INSERT_OP:
-            /* Server: L moves below R when R inserted at or above it. */
-            if (ltype == INSERT_OP && q > lpos) *rpos = q + 1;
-            else if (ltype == DELETE_OP && q > lpos) *rpos = q - 1;
-            break;
-        case DELETE_OP:
-            if (ltype == INSERT_OP) {
-                if (q >= lpos) *rpos = q + 1;
-            } else if (ltype == DELETE_OP) {
-                if (q == lpos) *rtype = SYNC_NOOP;      /* both deleted the same line */
-                else if (q > lpos) *rpos = q - 1;
-            }
-            /* L = UPD of the same line: the server drops L, the line still goes. */
-            break;
-        case UPDATE_OP:
-            if (ltype == INSERT_OP) {
-                if (q >= lpos) *rpos = q + 1;
-            } else if (ltype == DELETE_OP) {
-                if (q == lpos) *rtype = SYNC_NOOP;      /* our delete wins */
-                else if (q > lpos) *rpos = q - 1;
-            } else if (ltype == UPDATE_OP && q == lpos) {
-                *rtype = SYNC_NOOP;                     /* our update is applied last */
-            }
-            break;
-    }
-}
-
-/* Returns 0, or -1 if the change doesn't fit the local copy (out of step). */
-static int remote_change(DocSync *s, long rev, int type, int pos, const char *text, SyncEvent *ev) {
+static int remote_change(DocSync *s, long rev, int type, int pos, int col, const char *text, SyncEvent *ev) {
     if (rev != s->rev + 1) return -1;
 
-    /* Adjust R past our in-flight edit, then each queued edit in order, and
-     * adjust each of those as the server will (it applies R first). */
-    int rtype = type, rpos = pos;
+    OtOp r = as_ot(type, pos, col, text);
+    int cancelled = 0;
     int nchain = s->npending + (s->has_inflight ? 1 : 0);
-    for (int i = 0; i < nchain && rtype != SYNC_NOOP; i++) {
+    for (int i = 0; i < nchain && !cancelled; i++) {
         SyncOp *L = (s->has_inflight && i == 0) ? &s->inflight : &s->pending[i - (s->has_inflight ? 1 : 0)];
         if (L->type == SYNC_NOOP) continue;
-        int nt = rtype, np = rpos;
-        remote_after_local(&nt, &np, L->type, L->pos);
-        if (ot_transform(L->type, &L->pos, rtype, rpos) == OT_DROP) {
+        OtOp local = as_ot(L->type, L->pos, L->col, L->text);
+        OtOp before = r;
+        if (ot_transform_remote(&r, &local) == OT_DROP) cancelled = 1;
+        if (ot_transform_op(&local, &before) == OT_DROP) {
             L->type = SYNC_NOOP;       /* the server will drop it too */
             free_op(L);
+        } else {
+            L->pos = local.line;
+            L->col = local.col;
         }
-        rtype = nt;
-        rpos = np;
     }
 
     /* Queued edits that were cancelled will never be sent. */
@@ -222,14 +283,16 @@ static int remote_change(DocSync *s, long rev, int type, int pos, const char *te
     }
     s->npending = k;
 
-    if (rtype != SYNC_NOOP) {
-        if (!valid_pos(s, rtype, rpos)) return -1;
-        apply(s, rtype, rpos, text);
+    if (!cancelled) {
+        if (!valid_op(s, r.type, r.line, r.col)) return -1;
+        apply(s, r.type, r.line, r.col, text);
     }
     s->rev = rev;
     ev->kind = SYNC_EV_REMOTE;
-    ev->type = rtype;
-    ev->pos = rpos;
+    ev->type = cancelled ? SYNC_NOOP : r.type;
+    ev->pos = r.line;
+    ev->col = r.col;
+    ev->len = r.len;
     return 0;
 }
 
@@ -239,18 +302,20 @@ static int op_from_name(const char *name) {
     if (strcmp(name, "INS") == 0) return INSERT_OP;
     if (strcmp(name, "DEL") == 0) return DELETE_OP;
     if (strcmp(name, "UPD") == 0) return UPDATE_OP;
+    if (strcmp(name, "CINS") == 0) return CHAR_INSERT_OP;
+    if (strcmp(name, "CDEL") == 0) return CHAR_DELETE_OP;
     return SYNC_NOOP;
 }
 
 static SyncEvent resync(DocSync *s) {
-    SyncEvent ev = { SYNC_EV_RESYNC, SYNC_NOOP, 0, NULL };
+    SyncEvent ev = { SYNC_EV_RESYNC, SYNC_NOOP, 0, 0, 0, NULL };
     clear_queue(s);
     sync_expect_reload(s);
     return ev;
 }
 
 SyncEvent sync_handle_line(DocSync *s, char *line) {
-    SyncEvent ev = { SYNC_EV_NONE, SYNC_NOOP, 0, NULL };
+    SyncEvent ev = { SYNC_EV_NONE, SYNC_NOOP, 0, 0, 0, NULL };
 
     /* Lines of a DOC block we are loading. */
     if (s->doc_expect > 0) {
@@ -288,7 +353,7 @@ SyncEvent sync_handle_line(DocSync *s, char *line) {
     }
 
     if (strncmp(line, "APPLY ", 6) == 0) {
-        /* APPLY <rev> <user> <op> <pos>[ <text>] */
+        /* APPLY <rev> <user> <op> <line>[ <col>][ <text>] */
         ev.kind = SYNC_EV_CONSUMED;
         if (!s->loaded || s->load_next_doc) return ev;   /* already in the coming DOC */
         char *p = line + 6, *end;
@@ -303,9 +368,15 @@ SyncEvent sync_handle_line(DocSync *s, char *line) {
         if (!sp) return resync(s);
         *sp = '\0';
         int type = op_from_name(opname);
-        int pos = (int)strtol(sp + 1, &end, 10);
+        int pos = (int)strtol(sp + 1, &end, 10), col = 0;
+        if (is_char_op(type)) {
+            if (*end != ' ') return resync(s);
+            p = end + 1;
+            col = (int)strtol(p, &end, 10);
+            if (end == p) return resync(s);
+        }
         const char *text = (*end == ' ') ? end + 1 : "";
-        if (type == SYNC_NOOP || remote_change(s, rev, type, pos, text, &ev) < 0) return resync(s);
+        if (type == SYNC_NOOP || remote_change(s, rev, type, pos, col, text, &ev) < 0) return resync(s);
         ev.user = user;
         return ev;
     }

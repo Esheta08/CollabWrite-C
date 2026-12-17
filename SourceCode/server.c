@@ -419,30 +419,59 @@ static void move_cursors(Document *d, Client *editor, int type, int pos) {
     pthread_mutex_unlock(&clients_mutex);
 }
 
-/* Tell everyone in the room about a change, in the same format for edits,
- * undos and redos. Caller holds d->lock. */
 static const char *op_name(int type) {
-    return type == INSERT_OP ? "INS" : type == DELETE_OP ? "DEL" : "UPD";
+    switch (type) {
+        case INSERT_OP:      return "INS";
+        case DELETE_OP:      return "DEL";
+        case UPDATE_OP:      return "UPD";
+        case CHAR_INSERT_OP: return "CINS";
+        default:             return "CDEL";
+    }
 }
 
 /* Tell the room about the change that produced revision rev, and remember it
  * so later edits based on older revisions can be adjusted. Caller holds d->lock.
- * With ack set (an @rev edit), the author gets "ACK <rev> <op> <pos>" instead of
- * the APPLY: a client keeping its own copy has already applied its edit, and
- * this way every APPLY it receives is a change it has not applied yet. */
-static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text, int ack) {
+ * text is the line for INS/UPD and the inserted text for CINS.
+ * With ack set (an @rev edit), the author gets "ACK <rev> <op> <line> [<col>]"
+ * instead of the APPLY: a client keeping its own copy has already applied its
+ * edit, and this way every APPLY it receives is a change it has not applied yet. */
+static void announce_op(Document *d, Client *by, long rev, const OtOp *op, const char *text, int ack) {
     Client *skip = ack ? by : NULL;
-    switch (type) {
-        case INSERT_OP: broadcast_docf(d, skip, "APPLY %ld %s INS %d %s\n", rev, by->user, pos, new_text); break;
-        case DELETE_OP: broadcast_docf(d, skip, "APPLY %ld %s DEL %d\n", rev, by->user, pos); break;
-        case UPDATE_OP: broadcast_docf(d, skip, "APPLY %ld %s UPD %d %s\n", rev, by->user, pos, new_text); break;
+    const char *name = op_name(op->type);
+    switch (op->type) {
+        case INSERT_OP:
+        case UPDATE_OP:
+            broadcast_docf(d, skip, "APPLY %ld %s %s %d %s\n", rev, by->user, name, op->line, text);
+            break;
+        case DELETE_OP:
+            broadcast_docf(d, skip, "APPLY %ld %s DEL %d\n", rev, by->user, op->line);
+            break;
+        case CHAR_INSERT_OP:
+            broadcast_docf(d, skip, "APPLY %ld %s CINS %d %d %s\n", rev, by->user, op->line, op->col, text);
+            break;
+        case CHAR_DELETE_OP:
+            broadcast_docf(d, skip, "APPLY %ld %s CDEL %d %d\n", rev, by->user, op->line, op->col);
+            break;
     }
-    if (ack) replyf(by, "ACK %ld %s %d\n", rev, op_name(type), pos);
+    if (ack) {
+        if (op->type == CHAR_INSERT_OP || op->type == CHAR_DELETE_OP)
+            replyf(by, "ACK %ld %s %d %d\n", rev, name, op->line, op->col);
+        else
+            replyf(by, "ACK %ld %s %d\n", rev, name, op->line);
+    }
     OpRecord *r = &d->recent[rev % OT_WINDOW];
-    r->type = type;
-    r->pos = pos;
+    r->type = op->type;
+    r->pos = op->line;
+    r->col = op->col;
+    r->len = op->len;
     snprintf(r->user, sizeof(r->user), "%s", by->user);
-    move_cursors(d, by, type, pos);
+    move_cursors(d, by, op->type, op->line);
+}
+
+/* A whole-line change (also used by UNDO, REDO and RESTORE). */
+static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text, int ack) {
+    OtOp op = { type, pos, 0, 0 };
+    announce_op(d, by, rev, &op, new_text, ack);
 }
 
 /* ---------- command parsing ---------- */
@@ -471,9 +500,7 @@ static int parse_pos(char **p, int *pos) {
     return 0;
 }
 
-/* INS / DEL / UPD. The edit is saved to SQLite first; only if that succeeds is
- * it applied in memory and broadcast, so memory and disk never disagree. */
-/* Parse the line number of an edit. Exactly one space separates it from the
+/* Parse a line or column number of an edit. Exactly one space separates it from the
  * text, so text keeps its leading spaces (indentation). */
 static int parse_edit_pos(char **p, int *pos) {
     char *end;
@@ -487,88 +514,146 @@ static int parse_edit_pos(char **p, int *pos) {
     return 0;
 }
 
-/* base_rev is the revision the client's position refers to, or -1 to mean
+/* Why an @rev edit was dropped, from the kind of change that made it impossible. */
+static const char *drop_reason(int done_type) {
+    switch (done_type) {
+        case DELETE_OP:      return "that line was deleted";
+        case UPDATE_OP:      return "that line was replaced";
+        case CHAR_DELETE_OP: return "that character was already deleted";
+        default:             return "it no longer applies";
+    }
+}
+
+/*
+ * INS / DEL / UPD (whole lines) and CINS / CDEL (within a line).
+ *
+ * base_rev is the revision the client's position refers to, or -1 to mean
  * "the current text". If other changes happened after base_rev, the position
- * is adjusted for each of them in order (see ot.h). */
+ * is adjusted for each of them in order (see ot.h).
+ *
+ * The edit is saved to SQLite first; only if that succeeds is it applied in
+ * memory and broadcast, so memory and disk never disagree. CINS and CDEL are
+ * saved, and kept in the undo history, as an update of the whole line.
+ */
 static void edit_command(Client *c, int type, char *args, const char *usage, long base_rev) {
-    int pos;
-    if (parse_edit_pos(&args, &pos) < 0) {
+    OtOp op = { type, 0, 0, 0 };
+    int is_char = (type == CHAR_INSERT_OP || type == CHAR_DELETE_OP);
+    if (parse_edit_pos(&args, &op.line) < 0 || (is_char && parse_edit_pos(&args, &op.col) < 0) ||
+        (type == CHAR_INSERT_OP && *args == '\0') || (type == CHAR_DELETE_OP && *args != '\0')) {
         replyf(c, "ERR usage: %s\n", usage);
         return;
     }
+    if (type == CHAR_INSERT_OP) op.len = (int)strlen(args);
+
+    /* How the client named the position, for messages. */
+    char where[32];
+    if (is_char) snprintf(where, sizeof(where), "%d %d", op.line, op.col);
+    else snprintf(where, sizeof(where), "%d", op.line);
+    const char *what = op_name(type);
+
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
 
     /* An @rev edit that is not applied always gets a "CONFLICT dropped" reply
-     * (never a plain ERR), so a client waiting for its ACK knows to stop waiting. */
-    int orig_pos = pos;
-    const char *what = op_name(type);
+     * (never a plain ERR), sent under the lock so it reaches the client in
+     * order with the APPLY messages around it. */
     char overwrote[USER_NAME_MAX + 1] = "";
     long overwrote_rev = 0;
     if (base_rev >= 0) {
         long oldest = d->load_rev > d->rev - OT_WINDOW ? d->load_rev : d->rev - OT_WINDOW;
         if (base_rev > d->rev || base_rev < oldest) {
             if (base_rev > d->rev)
-                replyf(c, "CONFLICT dropped %s %d @%ld: revision %ld is newer than the document (rev %ld)\n",
-                       what, orig_pos, base_rev, base_rev, d->rev);
+                replyf(c, "CONFLICT dropped %s %s @%ld: revision %ld is newer than the document (rev %ld)\n",
+                       what, where, base_rev, base_rev, d->rev);
             else
-                replyf(c, "CONFLICT dropped %s %d @%ld: revision %ld is too old (oldest usable is %ld); "
-                       "send GET to resync\n", what, orig_pos, base_rev, base_rev, oldest);
+                replyf(c, "CONFLICT dropped %s %s @%ld: revision %ld is too old (oldest usable is %ld); "
+                       "send GET to resync\n", what, where, base_rev, base_rev, oldest);
             pthread_mutex_unlock(&d->lock);
             return;
         }
         for (long r = base_rev + 1; r <= d->rev; r++) {
-            const OpRecord *done = &d->recent[r % OT_WINDOW];
-            int res = ot_transform(type, &pos, done->type, done->pos);
+            const OpRecord *rec = &d->recent[r % OT_WINDOW];
+            OtOp done = { rec->type, rec->pos, rec->col, rec->len };
+            int res = ot_transform_op(&op, &done);
             if (res == OT_DROP) {
-                /* Replied under the lock, so it reaches the client in order
-                 * with the APPLY messages around it. */
-                replyf(c, "CONFLICT dropped %s %d @%ld: that line was deleted by %s at rev %ld\n",
-                       what, orig_pos, base_rev, done->user, r);
+                replyf(c, "CONFLICT dropped %s %s @%ld: %s by %s at rev %ld\n",
+                       what, where, base_rev, drop_reason(rec->type), rec->user, r);
                 pthread_mutex_unlock(&d->lock);
                 return;
             }
             if (res == OT_OVERWRITE) {
-                snprintf(overwrote, sizeof(overwrote), "%s", done->user);
+                snprintf(overwrote, sizeof(overwrote), "%s", rec->user);
                 overwrote_rev = r;
             }
         }
     }
 
-    int limit = d->buf->line_count + (type == INSERT_OP ? 1 : 0);
-    if (pos >= limit) {
+    /* Check the (adjusted) position against the current text. */
+    int pos = op.line;
+    int valid = pos < d->buf->line_count + (type == INSERT_OP ? 1 : 0);
+    const char *old_text = (valid && type != INSERT_OP) ? getLine(d->buf, pos) : NULL;
+    if (valid && is_char) {
+        int len = (int)strlen(old_text);
+        valid = type == CHAR_INSERT_OP ? op.col <= len : op.col < len;
+    }
+    if (!valid) {
         if (base_rev >= 0)
-            replyf(c, "CONFLICT dropped %s %d @%ld: invalid position %d\n", what, orig_pos, base_rev, pos);
+            replyf(c, "CONFLICT dropped %s %s @%ld: invalid position\n", what, where, base_rev);
         else
-            replyf(c, "ERR invalid position %d\n", pos);
+            replyf(c, "ERR invalid position %s\n", where);
         pthread_mutex_unlock(&d->lock);
         return;
     }
-    const char *old_text = (type == INSERT_OP) ? NULL : getLine(d->buf, pos);
-    const char *new_text = (type == DELETE_OP) ? NULL : args;
 
-    long rev = storage_record_edit(d->id, c->user, "edit", type, pos, old_text, new_text);
+    /* The line's new text. */
+    char *spliced = NULL;
+    const char *new_text = (type == DELETE_OP) ? NULL : args;
+    if (is_char) {
+        size_t len = strlen(old_text), add = (type == CHAR_INSERT_OP) ? (size_t)op.len : 0;
+        spliced = malloc(len + add + 1);
+        if (!spliced) {
+            if (base_rev >= 0) replyf(c, "CONFLICT dropped %s %s @%ld: out of memory\n", what, where, base_rev);
+            else replyf(c, "ERR out of memory\n");
+            pthread_mutex_unlock(&d->lock);
+            return;
+        }
+        memcpy(spliced, old_text, (size_t)op.col);
+        if (type == CHAR_INSERT_OP) {
+            memcpy(spliced + op.col, args, add);
+            memcpy(spliced + op.col + add, old_text + op.col, len - (size_t)op.col + 1);
+        } else {
+            memcpy(spliced + op.col, old_text + op.col + 1, len - (size_t)op.col);
+        }
+        new_text = spliced;
+    }
+
+    int stored_type = is_char ? UPDATE_OP : type;
+    long rev = storage_record_edit(d->id, c->user, "edit", stored_type, pos, old_text, new_text);
     if (rev < 0) {
         if (base_rev >= 0)
-            replyf(c, "CONFLICT dropped %s %d @%ld: could not save edit\n", what, orig_pos, base_rev);
+            replyf(c, "CONFLICT dropped %s %s @%ld: could not save edit\n", what, where, base_rev);
         else
             replyf(c, "ERR could not save edit\n");
         pthread_mutex_unlock(&d->lock);
+        free(spliced);
         return;
     }
     d->rev = rev;
-    switch (type) {
-        case INSERT_OP: insertLine(d->buf, pos, args); break;
+    switch (stored_type) {
+        case INSERT_OP: insertLine(d->buf, pos, new_text); break;
         case DELETE_OP: deleteLine(d->buf, pos); break;
-        case UPDATE_OP: updateLine(d->buf, pos, args); break;
+        case UPDATE_OP: updateLine(d->buf, pos, new_text); break;
     }
-    announce(d, c, rev, type, pos, new_text, base_rev >= 0);
+    announce_op(d, c, rev, &op, type == CHAR_INSERT_OP ? args : new_text, base_rev >= 0);
     pthread_mutex_unlock(&d->lock);
 
     if (overwrote[0])
         replyf(c, "CONFLICT overwrote line %d @%ld: it was also changed by %s at rev %ld\n",
                pos, base_rev, overwrote, overwrote_rev);
-    if (new_text) learn_words(new_text);
+    /* Learn words only from whole lines: a CINS is usually part of a word
+     * still being typed, and would put fragments into the dictionary. */
+    if (!is_char && new_text) learn_words(new_text);
+    free(spliced);
 }
 
 /* UNDO / REDO: work out the change it makes, save it, then apply it. */
@@ -871,14 +956,15 @@ static void handle_command(Client *c, char *line) {
     Document *d = c->doc;   /* only this client's own thread changes c->doc */
     char *args;
 
-    /* "@<rev> INS|DEL|UPD ...": an edit whose position refers to revision <rev>. */
+    /* "@<rev> INS|DEL|UPD|CINS|CDEL ...": an edit whose position refers to revision <rev>. */
     long base_rev = -1;
     if (line[0] == '@') {
         char *p = line + 1;
         int r;
         if (!isdigit((unsigned char)*p) || parse_pos(&p, &r) < 0 || p[-1] != ' ' ||
-            !(match_cmd(p, "INS") || match_cmd(p, "DEL") || match_cmd(p, "UPD"))) {
-            replyf(c, "ERR usage: @<rev> INS|DEL|UPD ...\n");
+            !(match_cmd(p, "INS") || match_cmd(p, "DEL") || match_cmd(p, "UPD") ||
+              match_cmd(p, "CINS") || match_cmd(p, "CDEL"))) {
+            replyf(c, "ERR usage: @<rev> INS|DEL|UPD|CINS|CDEL ...\n");
             return;
         }
         base_rev = r;
@@ -888,6 +974,10 @@ static void handle_command(Client *c, char *line) {
     if ((args = match_cmd(line, "INS")))      edit_command(c, INSERT_OP, args, "INS <pos> <text>", base_rev);
     else if ((args = match_cmd(line, "DEL"))) edit_command(c, DELETE_OP, args, "DEL <pos>", base_rev);
     else if ((args = match_cmd(line, "UPD"))) edit_command(c, UPDATE_OP, args, "UPD <pos> <text>", base_rev);
+    else if ((args = match_cmd(line, "CINS")))
+        edit_command(c, CHAR_INSERT_OP, args, "CINS <line> <col> <text>", base_rev);
+    else if ((args = match_cmd(line, "CDEL")))
+        edit_command(c, CHAR_DELETE_OP, args, "CDEL <line> <col>", base_rev);
     else if (strcmp(line, "UNDO") == 0)       undo_redo_command(c, 1);
     else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);

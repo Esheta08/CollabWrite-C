@@ -18,7 +18,7 @@ static void apply(Doc *d, int type, int pos, int id) {
     else d->v[pos] = id;   /* update: line gets new content id */
 }
 static int find(Doc *d, int id) { for (int i = 0; i < d->n; i++) if (d->v[i] == id) return i; return -1; }
-int main(void) {
+static int line_properties(void) {
     srand(1); int fails = 0, drops = 0, overwrites = 0;
     for (int t = 0; t < 200000; t++) {
         Doc D; D.n = rand() % 8; for (int i = 0; i < D.n; i++) D.v[i] = i + 1;
@@ -55,6 +55,150 @@ int main(void) {
             }
         }
     }
-    printf("200000 cases, %d drops, %d overwrites, %d failures\n", drops, overwrites, fails);
+    printf("whole lines: 200000 cases, %d drops, %d overwrites, %d failures\n", drops, overwrites, fails);
+    return fails;
+}
+
+/*
+ * Character edits. Every line and every character has a unique id. Pick a
+ * document D, a CINS or CDEL made on D, and a chain of random edits of all
+ * five kinds applied to D first. After adjusting the edit with
+ * ot_transform_op through the chain:
+ *   - it is dropped exactly when what it refers to is gone: its line was
+ *     deleted or replaced (UPD), or, for CDEL, its character was deleted;
+ *   - CDEL removes exactly the character it meant;
+ *   - CINS lands in the same line, after every surviving character that was
+ *     before its column in D and before every one that was after it.
+ */
+#define CL 6
+#define CC 48
+typedef struct { int n, id[CL], len[CL], ch[CL][CC]; } Text;
+static int fresh = 1;
+
+static void text_apply(Text *t, const OtOp *op, int *inserted) {
+    int p = op->line;
+    switch (op->type) {
+        case INSERT_OP:
+        case UPDATE_OP:
+            if (op->type == INSERT_OP) {
+                memmove(t->id + p + 1, t->id + p, sizeof(int) * (size_t)(t->n - p));
+                memmove(t->len + p + 1, t->len + p, sizeof(int) * (size_t)(t->n - p));
+                memmove(t->ch + p + 1, t->ch + p, sizeof(t->ch[0]) * (size_t)(t->n - p));
+                t->n++;
+            }
+            t->id[p] = fresh++;
+            t->len[p] = rand() % 4;
+            for (int i = 0; i < t->len[p]; i++) t->ch[p][i] = fresh++;
+            break;
+        case DELETE_OP:
+            memmove(t->id + p, t->id + p + 1, sizeof(int) * (size_t)(t->n - p - 1));
+            memmove(t->len + p, t->len + p + 1, sizeof(int) * (size_t)(t->n - p - 1));
+            memmove(t->ch + p, t->ch + p + 1, sizeof(t->ch[0]) * (size_t)(t->n - p - 1));
+            t->n--;
+            break;
+        case CHAR_INSERT_OP:
+            memmove(t->ch[p] + op->col + op->len, t->ch[p] + op->col, sizeof(int) * (size_t)(t->len[p] - op->col));
+            for (int i = 0; i < op->len; i++) t->ch[p][op->col + i] = inserted ? inserted[i] : fresh++;
+            t->len[p] += op->len;
+            break;
+        case CHAR_DELETE_OP:
+            memmove(t->ch[p] + op->col, t->ch[p] + op->col + 1, sizeof(int) * (size_t)(t->len[p] - op->col - 1));
+            t->len[p]--;
+            break;
+    }
+}
+
+static int random_edit(const Text *t, OtOp *op) {
+    int r = rand() % 5;
+    op->col = op->len = 0;
+    if (t->n == 0 || (r == 0 && t->n < CL)) { op->type = INSERT_OP; op->line = rand() % (t->n + 1); return t->n < CL; }
+    op->line = rand() % t->n;
+    if (r == 1) { op->type = DELETE_OP; return 1; }
+    if (r == 2) { op->type = UPDATE_OP; return 1; }
+    int len = t->len[op->line];
+    if (r == 3 || len == 0) {
+        op->type = CHAR_INSERT_OP;
+        op->col = rand() % (len + 1);
+        op->len = 1 + rand() % 3;
+        return len + op->len <= CC;
+    }
+    op->type = CHAR_DELETE_OP;
+    op->col = rand() % len;
+    return 1;
+}
+
+static int find_line(const Text *t, int id) {
+    for (int i = 0; i < t->n; i++) if (t->id[i] == id) return i;
+    return -1;
+}
+static int find_char(const Text *t, int line, int id) {
+    for (int i = 0; i < t->len[line]; i++) if (t->ch[line][i] == id) return i;
+    return -1;
+}
+
+static int char_properties(void) {
+    srand(2);
+    int fails = 0, drops = 0, kept = 0;
+    for (int t = 0; t < 200000; t++) {
+        Text D;
+        D.n = 1 + rand() % 4;
+        for (int i = 0; i < D.n; i++) {
+            D.id[i] = fresh++;
+            D.len[i] = rand() % 6;
+            for (int k = 0; k < D.len[i]; k++) D.ch[i][k] = fresh++;
+        }
+        /* The edit made on D. */
+        OtOp x = { 0, rand() % D.n, 0, 0 };
+        int len = D.len[x.line];
+        if (len > 0 && rand() % 2) { x.type = CHAR_DELETE_OP; x.col = rand() % len; }
+        else { x.type = CHAR_INSERT_OP; x.col = rand() % (len + 1); x.len = 2; }
+        int line_id = D.id[x.line], target = x.type == CHAR_DELETE_OP ? D.ch[x.line][x.col] : 0;
+        int dline = x.line, dcol = x.col;
+
+        /* Other edits applied first. */
+        Text S = D;
+        OtOp chain[6];
+        int k = rand() % 6;
+        for (int i = 0; i < k; i++) {
+            if (!random_edit(&S, &chain[i])) { k = i; break; }
+            text_apply(&S, &chain[i], NULL);
+        }
+        int res = OT_KEEP;
+        for (int i = 0; i < k && res != OT_DROP; i++) res = ot_transform_op(&x, &chain[i]);
+
+        int where = find_line(&S, line_id);
+        int gone = where < 0 || (x.type == CHAR_DELETE_OP && find_char(&S, where, target) < 0);
+        if (res == OT_DROP) {
+            drops++;
+            if (!gone) { fails++; if (fails < 5) printf("dropped but still there, case %d\n", t); }
+            continue;
+        }
+        kept++;
+        if (gone) { fails++; if (fails < 5) printf("not dropped though gone, case %d\n", t); continue; }
+        if (x.line != where) { fails++; if (fails < 5) printf("wrong line, case %d\n", t); continue; }
+        if (x.type == CHAR_DELETE_OP) {
+            if (S.ch[where][x.col] != target) { fails++; if (fails < 5) printf("deleted wrong character, case %d\n", t); }
+            continue;
+        }
+        if (x.col < 0 || x.col > S.len[where]) { fails++; if (fails < 5) printf("column out of range, case %d\n", t); continue; }
+        int mine[2] = { -1, -2 };
+        text_apply(&S, &x, mine);
+        int at = find_char(&S, where, -1);
+        for (int i = 0; i < D.len[dline]; i++) {
+            int w = find_char(&S, where, D.ch[dline][i]);
+            if (w < 0) continue;              /* deleted meanwhile */
+            if ((i < dcol && w > at) || (i >= dcol && w < at)) {
+                fails++;
+                if (fails < 5) printf("inserted text in the wrong place, case %d\n", t);
+                break;
+            }
+        }
+    }
+    printf("characters: 200000 cases, %d kept, %d drops, %d failures\n", kept, drops, fails);
+    return fails;
+}
+
+int main(void) {
+    int fails = line_properties() + char_properties();
     return fails != 0;
 }

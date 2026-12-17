@@ -96,6 +96,44 @@ a.cmd("GET")
 r=a.cmd(f"@{cur} UPD 0 old"); check("revision outside window refused", any("too old" in l and "send GET to resync" in l for l in r), r)
 a.close(); b.close()
 
+# ---- edits within a line (CINS / CDEL) ----
+c1=Conn("carol"); c2=Conn("dave")
+c1.cmd("NEW chars"); c2.cmd("OPEN chars")
+c1.cmd("INS 0 hello world")                                   # rev 1
+r=c2.cmd("@1 CINS 0 5 ,")                                     # rev 2: "hello, world"
+check("CINS acknowledged with line and column", "ACK 2 CINS 0 5" in r, r)
+r=c1.cmd("@1 CINS 0 11 !")                                    # rev 3: end of line as of rev 1
+check("typing at the end of a line someone changed lands at the new end",
+      "ACK 3 CINS 0 12" in r and c1.get()[1]==["hello, world!"], (r, c1.get()))
+check("others get APPLY with line, column and text", "APPLY 3 carol CINS 0 12 !" in c2.lines, c2.lines[-3:])
+c2.cmd("@3 CDEL 0 5")                                         # rev 4: delete the comma
+r=c1.cmd("@3 CDEL 0 5")
+check("deleting a character someone already deleted is dropped",
+      any(l.startswith("CONFLICT dropped CDEL 0 5 @3: that character was already deleted by dave at rev 4") for l in r), r)
+r=c1.cmd("@3 CINS 0 7 big ")                                  # after "hello, " as of rev 3
+check("typing after a deleted character still lands in the right place",
+      "ACK 5 CINS 0 6" in r and c1.get()[1]==["hello big world!"], (r, c1.get()))
+c2.cmd("UPD 0 new line")                                      # rev 6
+r=c1.cmd("@5 CINS 0 0 x")
+check("typing on a line someone replaced is dropped",
+      any(l.startswith("CONFLICT dropped CINS 0 0 @5: that line was replaced by dave at rev 6") for l in r), r)
+r=c1.cmd("CINS 0 0   ")
+check("CINS keeps spaces", c1.get()[1]==["  new line"], c1.get())
+check("CINS with no text refused", "ERR usage: CINS <line> <col> <text>" in c1.cmd("CINS 0 1"))
+check("CDEL with extra words refused", "ERR usage: CDEL <line> <col>" in c1.cmd("CDEL 0 1 x"))
+check("CINS past the end refused", any(l.startswith("ERR invalid position 0 99") for l in c1.cmd("CINS 0 99 x")))
+r=c1.cmd(f"@{c1.get()[0]} CDEL 0 99")
+check("@rev CDEL past the end dropped", any(l.startswith("CONFLICT dropped CDEL 0 99") and "invalid position" in l for l in r), r)
+r=c1.cmd("HISTORY 1")
+check("character edits are saved as line updates", any("edit UPD 0   new line (was: new line)" in l for l in r), r)
+c1.cmd("UNDO")
+check("UNDO of a character edit restores the line", c1.get()[1]==["new line"], c1.get())
+c1.cmd("CINS 0 0 zqzqfragment "); c1.cmd("UPD 0 zqzqwhole")
+r=c1.cmd("AUTOCOMPLETE zqzq")
+check("words are learned from whole lines, not from typing in progress",
+      any("zqzqwhole" in l and "zqzqfragment" not in l for l in r if l.startswith("SUGGEST")), r)
+c1.close(); c2.close()
+
 # ---- end-to-end intent check with concurrent stale edits ----
 mon=Conn("monitor"); time.sleep(.2)
 mon.cmd("NEW ot"); r=None

@@ -81,6 +81,16 @@ check("unknown escape sequences are ignored", doc()[-1]=="third!", doc())
 keys("\x1bOB\x05 hap", .8); keys("\t", .5); time.sleep(.3)
 last=doc()[-1]
 check("Tab accepts an autocomplete suggestion", last.startswith("third! hap") and len(last) > len("third! hap"), last)
+# Typing on the same line as someone else: both keep their text.
+keys("\x05\rabc"); time.sleep(.4)            # End, Enter, type on a new last line
+n=len(doc())-1
+check("new line typed", doc()[-1]=="abc", doc())
+bob.sendall(f"CINS {n} 0 XY\n".encode())      # bob types at the start of alice's line
+pump(.6)
+keys("d"); time.sleep(.4)
+check("bob's text before alice's cursor: both kept, alice's cursor stayed put", doc()[-1]=="XYabcd", doc()[-1])
+keys("\x7f\x7f"); time.sleep(.4)             # Backspace twice: deletes alice's "cd"
+check("Backspace deletes the right characters after bob's insert", doc()[-1]=="XYab", doc()[-1])
 keys("\x11", .5)                              # Ctrl+Q
 wp, st = 0, 0
 for _ in range(100):                          # up to 10 s (slower under sanitizers)
