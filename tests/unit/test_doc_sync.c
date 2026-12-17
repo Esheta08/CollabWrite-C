@@ -92,8 +92,12 @@ int main(int argc, char **argv) {
     int trials = argc > 1 ? atoi(argv[1]) : 1000, bad = 0;
     for (int t = 0; t < trials; t++) {
         srand(t + 1);
-        for (int i = 0; i < Sn; i++) free(S[i]); Sn = 0; Srev = 0;
-        for (int i = 0; i < rand() % 5; i++) s_change(INSERT_OP, i, "init", "srv", -1);
+        for (int i = 0; i < Sn; i++) free(S[i]);
+        Sn = 0;
+        Srev = 0;
+        /* Starting text: in the document before any client connects, so no messages. */
+        int initial = rand() % 5;
+        for (int i = 0; i < initial; i++) s_apply(INSERT_OP, i, "init");
         for (int c = 0; c < NC; c++) { c2s[c].h = c2s[c].t = 0; s2c[c].h = s2c[c].t = 0; sync_init(&cl[c]); s_send_doc(c, 1); }
         int steps = 50 + rand() % 400;
         for (int s = 0; s < steps; s++) {

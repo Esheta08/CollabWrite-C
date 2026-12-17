@@ -48,6 +48,19 @@ def run(cmd, env):
     return p.returncode == 0 and not timed_out, out, time.time() - start
 
 
+def annotate(name, out):
+    """On GitHub Actions, attach a failure summary to the run as an annotation,
+    so it shows on the run and pull request pages."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    lines = out.rstrip().splitlines()
+    fails = [l for l in lines if l.startswith("FAIL")][:15]
+    tail = lines[-40:]
+    text = "\n".join(fails + ["--- end of output ---"] + tail)[-8000:]
+    text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::error title={name} failed::{text}", flush=True)
+
+
 def main():
     os.chdir(ROOT)
     words = [w.lower() for w in sys.argv[1:]]
@@ -83,6 +96,7 @@ def main():
     failed = [r for r in results if not r[1]]
     for name, _, out, _ in failed:
         print(f"\n===== {name} output =====\n{out.rstrip()}")
+        annotate(name, out)
     print(f"\n{len(results) - len(failed)} of {len(results)} test programs passed.")
     return 1 if failed or not results else 0
 

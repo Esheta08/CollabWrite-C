@@ -15,7 +15,7 @@ jobs:
       matrix:
         target: [test, test-tsan, test-asan]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install SQLite and ncurses
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libncurses-dev
       - name: Let ThreadSanitizer map its memory
@@ -30,6 +30,6 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: make test
         run: make test

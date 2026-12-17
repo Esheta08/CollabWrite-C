@@ -32,11 +32,11 @@
 #undef CTRL
 #define CTRL(k) ((k) & 0x1f)
 
-typedef struct { char name[40]; int line; } User;
+typedef struct { char name[64]; int line; } User;
 
 static DocSync doc;
 static int sock = -1;
-static char me[40] = "";
+static char me[64] = "";
 static char docname[80] = "default";
 static const char *want_doc = NULL;    /* document named on the command line */
 
@@ -318,9 +318,9 @@ static void handle_server_line(char *raw) {
         return;
     }
     if (users_expect > 0) {                    /* body of a USERS reply */
-        char name[40];
+        char name[64];
         int line;
-        if (sscanf(raw, "%39s line %d", name, &line) == 2) set_user(name, line);
+        if (sscanf(raw, "%63s line %d", name, &line) == 2) set_user(name, line);
         users_expect--;
         return;
     }
@@ -359,7 +359,7 @@ static void handle_server_line(char *raw) {
 
     char a[64], b[64];
     int n;
-    if (sscanf(line, "WELCOME %39s", a) == 1) {
+    if (sscanf(line, "WELCOME %63s", a) == 1) {
         snprintf(me, sizeof(me), "%s", a);
     } else if (sscanf(line, "OPENED %79s", docname) == 1) {
         nusers = 0;

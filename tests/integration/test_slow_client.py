@@ -54,12 +54,29 @@ for i in range(30):
 check("server keeps answering other users while a client stops reading", not froze, "no reply within 3s")
 if not froze:
     check(f"worst reply time {worst*1000:.0f} ms is under 1 s", worst<1, worst)
-    deadline=time.time()+20
-    while time.time()<deadline and "LEAVE sloth" not in b.text(): time.sleep(.1)
-    check("the slow client was disconnected and others told", "LEAVE sloth" in b.text())
-    wt.join(60)
-    lat=a.ask("GET","DOC 1200 rev 1200\n",30)
-    check("writer's edits all applied; a 9.6 MB GET reply is not mistaken for slowness", lat is not None, a.text()[-200:])
+    # How fast the server gets through the edits depends on the machine (a
+    # ThreadSanitizer build on a CI runner is several times slower), so wait as
+    # long as edits keep arriving rather than for a fixed time.
+    def applied():
+        with b.lock: return b.data.count(b" alice INS 0 ")
+    def wait_while_progressing(cond, stall=30, cap=400):
+        start=time.time(); last=-1; last_change=time.time()
+        while not cond():
+            n=applied()
+            if n!=last: last, last_change = n, time.time()
+            if time.time()-last_change > stall or time.time()-start > cap: return False
+            time.sleep(.1)
+        return True
+    def left():
+        with b.lock: return b"LEAVE sloth" in b.data
+    gone=wait_while_progressing(left)
+    check("the slow client was disconnected and others told", gone,
+          f"no LEAVE sloth; {applied()} of 1200 edits had reached bob")
+    done=wait_while_progressing(lambda: applied()==1200)
+    check("all 1200 edits were applied and broadcast", done, f"only {applied()} of 1200 reached bob")
+    if done:
+        lat=a.ask("GET","DOC 1200 rev 1200\n",120)
+        check("a 9.6 MB GET reply is not mistaken for slowness", lat is not None, a.text()[-200:])
 srv.send_signal(signal.SIGINT)
 try: out,_=srv.communicate(timeout=10)
 except subprocess.TimeoutExpired:
