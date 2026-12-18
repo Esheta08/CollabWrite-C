@@ -60,7 +60,7 @@ static pthread_mutex_t dict_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Caller holds clients_mutex. */
 static int name_in_use(const char *name, const Client *except) {
     for (Client *c = clients; c; c = c->next)
-        if (c != except && strcmp(c->user, name) == 0) return 1;
+        if (c != except && !c->replaced && strcmp(c->user, name) == 0) return 1;
     return 0;
 }
 
@@ -581,6 +581,11 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
 
+    if (c->replaced) {          /* its editor has reconnected and will send this again */
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
+
     /* An @rev edit that is not applied always gets a "CONFLICT dropped" reply
      * (never a plain ERR), sent under the lock so it reaches the client in
      * order with the APPLY messages around it. */
@@ -665,7 +670,8 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
     }
 
     int stored_type = is_char ? UPDATE_OP : type;
-    long rev = storage_record_edit(d->id, c->user, "edit", stored_type, pos, old_text, new_text);
+    long rev = storage_record_edit(d->id, c->user, base_rev >= 0 && c->session[0] ? c->session : NULL,
+                                   "edit", stored_type, pos, old_text, new_text);
     if (rev < 0) {
         if (base_rev >= 0)
             replyf(c, "CONFLICT dropped %s %s @%ld: could not save edit\n", what, where, base_rev);
@@ -700,6 +706,10 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
 static void undo_redo_command(Client *c, int is_undo) {
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
+    if (c->replaced) {
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
     const EditOperation *op = is_undo ? peekUndo(d->buf) : peekRedo(d->buf);
     if (!op) {
         pthread_mutex_unlock(&d->lock);
@@ -721,7 +731,7 @@ static void undo_redo_command(Client *c, int is_undo) {
         }
     }
 
-    long rev = storage_record_edit(d->id, c->user, is_undo ? "undo" : "redo",
+    long rev = storage_record_edit(d->id, c->user, NULL, is_undo ? "undo" : "redo",
                                    type, op->position, old_text, new_text);
     if (rev < 0) {
         pthread_mutex_unlock(&d->lock);
@@ -772,18 +782,80 @@ static void login_command(Client *c, const char *name) {
         broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
 }
 
+/* Shut out older connections of the same session: an editor that reconnects may
+ * do so before the server notices its old connection is gone, and an edit still
+ * on its way through that one must not be applied after the editor has asked
+ * what was. Setting the flag under the document's lock means every edit is
+ * either already applied or never will be. */
+static void replace_old_connections(Client *c) {
+    for (;;) {
+        Document *d = NULL;
+        pthread_mutex_lock(&clients_mutex);
+        for (Client *o = clients; o && !d; o = o->next)
+            if (o != c && !o->replaced && strcmp(o->session, c->session) == 0) d = o->doc;
+        pthread_mutex_unlock(&clients_mutex);
+        if (!d) return;
+
+        pthread_mutex_lock(&d->lock);
+        pthread_mutex_lock(&clients_mutex);
+        char gone[USER_NAME_MAX + 1] = "";
+        for (Client *o = clients; o; o = o->next) {
+            if (o != c && !o->replaced && o->doc == d && strcmp(o->session, c->session) == 0) {
+                o->replaced = 1;
+                snprintf(gone, sizeof(gone), "%s", o->user);
+                shutdown(o->sock, SHUT_RDWR);     /* its own thread cleans up */
+                break;
+            }
+        }
+        pthread_mutex_unlock(&clients_mutex);
+        if (gone[0]) broadcast_docf(d, NULL, "LEAVE %s\n", gone);
+        pthread_mutex_unlock(&d->lock);
+    }
+}
+
+/* SESSION <id>: name this editor session, so that it can RESUME after losing
+ * its connection. */
+static void session_command(Client *c, const char *id) {
+    if (!valid_name(id, SESSION_MAX)) {
+        replyf(c, "ERR session ids are 1-%d letters, digits, '_', '-' or '.'\n", SESSION_MAX);
+        return;
+    }
+    pthread_mutex_lock(&clients_mutex);
+    snprintf(c->session, sizeof(c->session), "%s", id);
+    pthread_mutex_unlock(&clients_mutex);
+    replace_old_connections(c);
+    replyf(c, "SESSION ok\n");
+}
+
+/* RESUME: the document, preceded by the revision of the last @rev edit this
+ * session made in it (0 if none). */
+static void resume_command(Client *c) {
+    if (!c->session[0]) {
+        replyf(c, "ERR send SESSION <id> first\n");
+        return;
+    }
+    Document *d = c->doc;
+    pthread_mutex_lock(&d->lock);
+    long last = storage_last_session_rev(d->id, c->session);
+    char *text = last >= 0 ? buffer_to_string(d->buf) : NULL;
+    if (last < 0) replyf(c, "ERR storage error\n");
+    else replyf(c, "RESUME %ld\nDOC %d rev %ld\n%s", last, d->buf->line_count, d->rev, text ? text : "");
+    pthread_mutex_unlock(&d->lock);
+    free(text);
+}
+
 /* WHO: everyone in this document and the line they are on. */
 static void who_command(Client *c) {
     size_t cap = 32, len = 0;
     int count = 0;
     pthread_mutex_lock(&clients_mutex);
     for (Client *o = clients; o; o = o->next)
-        if (o->doc == c->doc) cap += strlen(o->user) + 32;
+        if (o->doc == c->doc && !o->replaced) cap += strlen(o->user) + 32;
     char *rows = malloc(cap);
     if (rows) {
         rows[0] = '\0';
         for (Client *o = clients; o; o = o->next) {
-            if (o->doc != c->doc) continue;
+            if (o->doc != c->doc || o->replaced) continue;
             len += (size_t)snprintf(rows + len, cap - len, "%s line %d%s\n",
                                     o->user, o->cursor, o == c ? " (you)" : "");
             count++;
@@ -1031,6 +1103,8 @@ static void handle_command(Client *c, char *line) {
     else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
     else if (strcmp(line, "LIST") == 0)       reply_owned(c, storage_list_docs());
     else if ((args = match_cmd(line, "LOGIN")))  login_command(c, args);
+    else if ((args = match_cmd(line, "SESSION"))) session_command(c, args);
+    else if (strcmp(line, "RESUME") == 0)     resume_command(c);
     else if (strcmp(line, "WHO") == 0)        who_command(c);
     else if ((args = match_cmd(line, "CURSOR"))) cursor_command(c, args);
     else if (strcmp(line, "BLAME") == 0)      reply_owned(c, storage_blame(d->id));
@@ -1133,7 +1207,10 @@ static void *client_thread(void *arg) {
         }
     }
 
-    broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
+    pthread_mutex_lock(&clients_mutex);
+    int replaced = c->replaced;         /* then the room has been told already */
+    pthread_mutex_unlock(&clients_mutex);
+    if (!replaced) broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
     remove_client(c);
     finish_client(c, 1);
     return NULL;

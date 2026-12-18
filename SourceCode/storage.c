@@ -10,8 +10,8 @@
 
 /* 1: initial; 2: lines.author, lines.updated_at;
  * 3: versions table, documents.current_vid, 'restore' operations;
- * 4: 'SPLIT' and 'JOIN' operations */
-#define SCHEMA_VERSION 4
+ * 4: 'SPLIT' and 'JOIN' operations; 5: operations.session */
+#define SCHEMA_VERSION 5
 
 /* The operations log: one row per change, numbered per document. */
 #define OPERATIONS_COLUMNS \
@@ -24,6 +24,7 @@
     "  old_text TEXT," \
     "  new_text TEXT," \
     "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now'))," \
+    "  session  TEXT," /* the editor session that sent it (see storage_last_session_rev) */ \
     "  PRIMARY KEY (doc_id, rev)" \
     ");"
 
@@ -71,6 +72,7 @@ enum {
     ST_SHIFT, ST_UNFLIP, ST_INSERT_LINE, ST_DELETE_LINE, ST_UPDATE_LINE,
     ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME,
     ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
+    ST_LAST_SESSION_REV,
     ST_COUNT
 };
 
@@ -93,7 +95,9 @@ static const char *SQL[ST_COUNT] = {
                        " WHERE doc_id = ?1 AND line_no = ?2",
     [ST_BUMP_REV]    = "UPDATE documents SET head_rev = head_rev + 1 WHERE id = ?1",
     [ST_INSERT_OP]   = "INSERT INTO operations(doc_id, rev, user, source, type, position,"
-                       " old_text, new_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                       " old_text, new_text, session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    [ST_LAST_SESSION_REV] = "SELECT COALESCE(MAX(rev), 0) FROM operations"
+                       " WHERE doc_id = ?1 AND session = ?2",
     [ST_LIST_DOCS]   = "SELECT d.name, d.head_rev,"
                        " (SELECT COUNT(*) FROM lines l WHERE l.doc_id = d.id)"
                        " FROM documents d ORDER BY d.name",
@@ -188,9 +192,13 @@ static int migrate(void) {
              * operations table to allow the new values ('restore' in v3,
              * 'SPLIT' and 'JOIN' in v4). */
             failed = exec("CREATE TABLE operations_new (" OPERATIONS_COLUMNS) < 0 ||
-                     exec("INSERT INTO operations_new SELECT * FROM operations;") < 0 ||
+                     exec("INSERT INTO operations_new(doc_id, rev, user, source, type, position, old_text, new_text, ts)"
+                          " SELECT doc_id, rev, user, source, type, position, old_text, new_text, ts"
+                          " FROM operations;") < 0 ||
                      exec("DROP TABLE operations;") < 0 ||
                      exec("ALTER TABLE operations_new RENAME TO operations;") < 0;
+        if (!failed && v == 4)
+            failed = exec("ALTER TABLE operations ADD COLUMN session TEXT;") < 0;
         if (failed) {
             exec("ROLLBACK;");
             return -1;
@@ -198,6 +206,9 @@ static int migrate(void) {
         if (exec("COMMIT;") < 0) return -1;
         printf("[STORAGE] Upgraded database schema from v%d to v%d\n", v, SCHEMA_VERSION);
     }
+    /* Not in SCHEMA: an old operations table only gets its session column above. */
+    if (exec("CREATE INDEX IF NOT EXISTS operations_session ON operations(doc_id, session, rev)"
+             " WHERE session IS NOT NULL;") < 0) return -1;
     char pragma[64];
     snprintf(pragma, sizeof(pragma), "PRAGMA user_version=%d;", SCHEMA_VERSION);
     return exec(pragma);
@@ -380,7 +391,7 @@ static int update_line(int doc_id, int pos, const char *text, const char *user) 
     return step_one_row(s);
 }
 
-static long record_edit_tx(int doc_id, const char *user, const char *source,
+static long record_edit_tx(int doc_id, const char *user, const char *session, const char *source,
                            int type, int pos, const char *old_text, const char *new_text) {
     const char *tname = type_name(type);
     if (!tname) return -1;
@@ -424,20 +435,35 @@ static long record_edit_tx(int doc_id, const char *user, const char *source,
     sqlite3_bind_int(s, 6, pos);
     if (old_text) sqlite3_bind_text(s, 7, old_text, -1, SQLITE_TRANSIENT);
     if (new_text) sqlite3_bind_text(s, 8, new_text, -1, SQLITE_TRANSIENT);
+    if (session) sqlite3_bind_text(s, 9, session, -1, SQLITE_TRANSIENT);
     if (step_one_row(s) < 0) return -1;
     return new_rev;
 }
 
-long storage_record_edit(int doc_id, const char *user, const char *source,
+long storage_record_edit(int doc_id, const char *user, const char *session, const char *source,
                          int type, int pos, const char *old_text, const char *new_text) {
     pthread_mutex_lock(&db_mutex);
     long rev = -1;
     if (db && exec("BEGIN IMMEDIATE;") == 0) {
-        rev = record_edit_tx(doc_id, user, source, type, pos, old_text, new_text);
+        rev = record_edit_tx(doc_id, user, session, source, type, pos, old_text, new_text);
         if (rev < 0 || exec("COMMIT;") < 0) {
             rollback();
             rev = -1;
         }
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rev;
+}
+
+long storage_last_session_rev(int doc_id, const char *session) {
+    pthread_mutex_lock(&db_mutex);
+    long rev = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_LAST_SESSION_REV);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_text(s, 2, session, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(s) == SQLITE_ROW) rev = sqlite3_column_int64(s, 0);
+        sqlite3_reset(s);
     }
     pthread_mutex_unlock(&db_mutex);
     return rev;
@@ -530,7 +556,7 @@ int storage_restore(int doc_id, const char *user, int target_vid,
         if ((*saved_vid = snapshot_tx(doc_id, user, label, current_content, rev)) < 0) goto fail;
     }
     for (int i = 0; i < n_edits; i++) {
-        long r = record_edit_tx(doc_id, user, "restore", edits[i].type, edits[i].pos,
+        long r = record_edit_tx(doc_id, user, NULL, "restore", edits[i].type, edits[i].pos,
                                 edits[i].old_text, edits[i].new_text);
         if (r < 0) goto fail;
         *new_rev = r;

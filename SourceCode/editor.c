@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -29,16 +30,36 @@
 #define MAX_LINE 4000          /* longest line the editor will build */
 #define MAX_USERS 64
 #define GUTTER 6               /* "1234" + marker + space */
+#define SILENCE_LIMIT 15       /* seconds without a word from the server (it answers our
+                                  WHO every 5 s) before the connection counts as lost */
+#define RETRY_MAX 10           /* longest wait between attempts to reconnect, in seconds */
 #undef CTRL
 #define CTRL(k) ((k) & 0x1f)
 
 typedef struct { char name[64]; int line; } User;
 
 static DocSync doc;
-static int sock = -1;
 static char me[64] = "";
 static char docname[80] = "default";
 static const char *want_doc = NULL;    /* document named on the command line */
+
+/* The connection. Editing goes on in every state; see doc_sync.h for how the
+ * edits made meanwhile are merged. */
+static enum {
+    ONLINE,
+    OFFLINE,                           /* waiting until retry_at to try again */
+    CONNECTING,                        /* connect() in progress */
+    RESUMING                           /* connected; waiting for the document */
+} conn = ONLINE;
+static int sock = -1;
+static int conn_failed;                /* a send failed: noticed by the main loop */
+static struct sockaddr_in server_addr;
+static char session[33];               /* random id, so the server recognises us again */
+static char login_name[64];            /* who we were when the connection was lost */
+static int resume_sent;
+static int retry_delay = 1;
+static time_t retry_at, last_heard, attempt_started;
+static int quit_warned;
 
 static int cy, cx;                     /* cursor: line, byte column */
 static int top, left;                  /* scroll position */
@@ -82,7 +103,21 @@ static void send_line(const char *fmt, ...) {
     va_end(ap);
     if (n < 0 || n >= (int)sizeof(buf) - 1) return;
     buf[n++] = '\n';
-    send_all(sock, buf, (size_t)n);
+    if ((conn == ONLINE || conn == RESUMING) && send_all(sock, buf, (size_t)n) < 0) conn_failed = 1;
+}
+
+static void send_edits(void) {
+    char *out = sync_take_outgoing(&doc);
+    if (!out) return;
+    if (send_all(sock, out, strlen(out)) < 0) conn_failed = 1;
+    free(out);
+}
+
+/* For commands only the server can carry out. */
+static int need_server(void) {
+    if (conn == ONLINE) return 1;
+    set_status("Not connected: you can keep typing, but this needs the server");
+    return 0;
 }
 
 static const char *line_at(int i) {
@@ -116,6 +151,95 @@ static void ov_begin(const char *title, int expect) {
     snprintf(ov_title, sizeof(ov_title), "%s", title);
     ov_expect = expect;
     ov_visible = 1;
+}
+
+/* ---------- losing and regaining the connection ---------- */
+
+static void make_session_id(void) {
+    unsigned char r[16];
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0 || read(fd, r, sizeof(r)) != (ssize_t)sizeof(r)) {
+        fprintf(stderr, "Cannot read /dev/urandom\n");
+        exit(1);
+    }
+    close(fd);
+    for (size_t i = 0; i < sizeof(r); i++) snprintf(session + 2 * i, 3, "%02x", r[i]);
+}
+
+/* A server that stops reading must not freeze the editor for long. */
+static void limit_send_time(void) {
+    struct timeval tv = { 3, 0 };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static void retry_later(void) {
+    if (sock >= 0) close(sock);
+    sock = -1;
+    conn = OFFLINE;
+    conn_failed = 0;
+    retry_at = time(NULL) + retry_delay;
+    retry_delay = retry_delay * 2 > RETRY_MAX ? RETRY_MAX : retry_delay * 2;
+}
+
+static void connection_lost(void) {
+    if (conn == ONLINE) {
+        snprintf(login_name, sizeof(login_name), "%s", me);
+        retry_delay = 1;
+        set_status("Connection lost. Keep typing: your changes will be merged when it is back.");
+    }
+    if (want_doc) {                    /* never got to our document: start afresh */
+        sync_free(&doc);
+        sync_init(&doc);
+        sync_follow_cursor(&doc, &cy, &cx);
+    }
+    sync_disconnected(&doc);
+    inlen = 0;
+    users_expect = ov_expect = nusers = 0;
+    last_cursor_sent = -1;
+    suggestions[0] = asked_prefix[0] = '\0';
+    retry_later();
+}
+
+static void connected(void) {
+    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) & ~O_NONBLOCK);
+    limit_send_time();
+    conn = RESUMING;
+    resume_sent = 0;
+    last_heard = time(NULL);
+    /* SESSION first: it shuts out our old connection, if the server still has
+     * it, which also frees our name. RESUME follows once OPENED arrives. */
+    send_line("SESSION %s", session);
+    if (login_name[0]) send_line("LOGIN %s", login_name);
+    send_line("OPEN %s", want_doc ? want_doc : docname);
+}
+
+static void start_connecting(void) {
+    attempt_started = time(NULL);
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0 || fcntl(sock, F_SETFL, O_NONBLOCK) < 0) {
+        retry_later();
+        return;
+    }
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) == 0) connected();
+    else if (errno == EINPROGRESS) conn = CONNECTING;
+    else retry_later();
+}
+
+static void finish_connecting(void) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) retry_later();
+    else connected();
+}
+
+/* Called about four times a second. */
+static void check_connection(void) {
+    time_t now = time(NULL);
+    if (conn_failed) connection_lost();
+    else if (conn == ONLINE && now - last_heard > SILENCE_LIMIT) connection_lost();
+    else if (conn == OFFLINE && now >= retry_at) start_connecting();
+    else if (conn == CONNECTING && now - attempt_started > 5) retry_later();
+    else if (conn == RESUMING && now - last_heard > SILENCE_LIMIT) connection_lost();
 }
 
 /* ---------- users and cursors ---------- */
@@ -175,7 +299,7 @@ static void request_suggestions(void) {
 }
 
 static void insert_text(const char *s) {
-    if (!doc.loaded || doc.load_next_doc) return;
+    if (!sync_editable(&doc)) return;
     ensure_line();
     size_t len = strlen(line_at(cy)), add = strlen(s);
     if (len + add > MAX_LINE) {
@@ -208,7 +332,7 @@ static void accept_suggestion(void) {
 }
 
 static void key_enter(void) {
-    if (!doc.loaded || doc.load_next_doc) return;
+    if (!sync_editable(&doc)) return;
     ensure_line();
     /* A split: others typing on this line keep their text, on its side of the break. */
     if (sync_split_line(&doc, cy, cx) < 0) return;
@@ -218,7 +342,7 @@ static void key_enter(void) {
 }
 
 static void key_backspace(void) {
-    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    if (!sync_editable(&doc) || doc.n == 0) return;
     const char *l = line_at(cy);
     if (cx > 0) {
         if (sync_delete_char(&doc, cy, cx - 1) == 0) cx--;
@@ -233,7 +357,7 @@ static void key_backspace(void) {
 }
 
 static void key_delete(void) {
-    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    if (!sync_editable(&doc) || doc.n == 0) return;
     const char *l = line_at(cy);
     int len = (int)strlen(l);
     if (cx < len) {
@@ -245,7 +369,7 @@ static void key_delete(void) {
 }
 
 static void key_kill_line(void) {
-    if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
+    if (!sync_editable(&doc) || doc.n == 0) return;
     sync_local(&doc, DELETE_OP, cy, NULL);
     clamp_cursor();
 }
@@ -311,24 +435,25 @@ static void handle_server_line(char *raw) {
         case SYNC_EV_LOADED:
             clamp_cursor();
             last_cursor_sent = -1;
+            if (conn == RESUMING) {
+                conn = ONLINE;
+                retry_delay = 1;
+                send_line("WHO");
+            }
+            if (ev.dropped) {
+                set_status("Document reloaded; %d unsent change(s) could not be merged", ev.dropped);
+                return;
+            }
+            if (ev.merged) {
+                set_status("Up to date with the server again%s",
+                           sync_busy(&doc) ? "; sending your changes" : "");
+                return;
+            }
             set_status("Opened '%s' (rev %ld, %d lines)", docname, doc.rev, doc.n);
             return;
         case SYNC_EV_REMOTE:
             if (ev.type != SYNC_NOOP) {
-                /* Someone typed or deleted before our cursor on our line: stay
-                 * on the same character. (Text inserted right at the cursor
-                 * goes before it, as the server orders it before ours.) */
-                if (ev.pos == cy && ev.type == CHAR_INSERT_OP && ev.col <= cx) cx += ev.len;
-                if (ev.pos == cy && ev.type == CHAR_DELETE_OP && ev.col < cx) cx--;
-                /* A line broken before our cursor takes us to the new line; a
-                 * line joined onto the one above takes us along. */
-                if (ev.pos == cy && ev.type == SPLIT_OP && ev.col <= cx) {
-                    cy++;
-                    cx -= ev.col;
-                } else {
-                    if (ev.type == JOIN_OP && cy == ev.pos + 1) cx += ev.col;
-                    cy = shift_line(cy, ev.type, ev.pos);
-                }
+                sync_move_cursor(&ev, &cy, &cx);
                 for (int i = 0; i < nusers; i++) users[i].line = shift_line(users[i].line, ev.type, ev.pos);
                 if (ev.user) set_user(ev.user, ev.type == SPLIT_OP ? ev.pos + 1 : ev.pos);
                 clamp_cursor();
@@ -339,7 +464,7 @@ static void handle_server_line(char *raw) {
             return;
         case SYNC_EV_RESYNC:
             send_line("GET");
-            set_status("Out of step with the server: reloading the document");
+            set_status("Out of step with the server: reloading (your unsent changes are kept)");
             return;
         case SYNC_EV_ACKED:
         case SYNC_EV_CONSUMED:
@@ -352,7 +477,23 @@ static void handle_server_line(char *raw) {
     int n;
     if (sscanf(line, "WELCOME %63s", a) == 1) {
         snprintf(me, sizeof(me), "%s", a);
+    } else if (strcmp(line, "SESSION ok") == 0) {
+        /* expected */
+    } else if (conn == RESUMING && strncmp(line, "OPENED ", 7) == 0) {
+        /* Our document again (or the one everybody starts in). */
+        char name[80];
+        const char *ours = want_doc ? want_doc : docname;
+        if (sscanf(line, "OPENED %79s", name) == 1 && strcmp(name, ours) == 0 && !resume_sent) {
+            send_line("RESUME");
+            resume_sent = 1;
+            snprintf(docname, sizeof(docname), "%s", name);
+            want_doc = NULL;
+        }
+    } else if (conn == RESUMING && !want_doc && strncmp(line, "ERR no such document", 20) == 0) {
+        conn_failed = 1;
+        set_status("'%s' is no longer on the server; your copy is kept here", docname);
     } else if (sscanf(line, "OPENED %79s", docname) == 1) {
+        if (want_doc && strcmp(docname, want_doc) == 0) want_doc = NULL;
         nusers = 0;
         send_line("WHO");
     } else if (sscanf(line, "JOIN %63s", a) == 1) {
@@ -382,7 +523,6 @@ static void handle_server_line(char *raw) {
         set_status("%s", line);                /* SNAPSHOT, RESTORED, CONFLICT, ERR, ... */
         if (strncmp(line, "ERR no such document", 20) == 0 && want_doc) {
             send_line("NEW %s", want_doc);     /* first time: create it */
-            want_doc = NULL;
         }
     }
 }
@@ -390,6 +530,7 @@ static void handle_server_line(char *raw) {
 static int read_server(void) {
     ssize_t r = recv(sock, inbuf + inlen, sizeof(inbuf) - 1 - inlen, 0);
     if (r <= 0) return -1;
+    last_heard = time(NULL);
     inlen += (size_t)r;
     size_t start = 0;
     char *nl;
@@ -432,8 +573,11 @@ static void draw(void) {
         size_t l = strlen(who);
         snprintf(who + l, sizeof(who) - l, "%s%s", i ? ", " : "", users[i].name);
     }
-    const char *state = !doc.loaded || doc.load_next_doc ? "loading"
-                      : sync_busy(&doc) ? "saving..." : "saved";
+    char state[64];
+    int unsent = doc.npending + (doc.has_inflight ? 1 : 0);
+    if (conn != ONLINE) snprintf(state, sizeof(state), "OFFLINE, %d unsent", unsent);
+    else snprintf(state, sizeof(state), "%s", !sync_editable(&doc) ? "loading"
+                  : doc.load_next_doc ? "merging" : unsent ? "saving..." : "saved");
     snprintf(title, sizeof(title), " CollabWrite | %s | rev %ld | %s | you: %s%s%s",
              docname, doc.rev, state, me, nusers ? " | here: " : "", who);
     attron(COLOR_PAIR(1) | A_BOLD);
@@ -525,7 +669,7 @@ static int handle_key(int ch) {
     if (prompting) {
         if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
             prompting = 0;
-            if (prompt_len > 0) send_line("%s", prompt_buf);
+            if (prompt_len > 0 && need_server()) send_line("%s", prompt_buf);
         } else if (ch == 27 || ch == CTRL('c')) {
             prompting = 0;
         } else if ((ch == KEY_BACKSPACE || ch == 127 || ch == 8) && prompt_len > 0) {
@@ -537,8 +681,13 @@ static int handle_key(int ch) {
         return 0;
     }
 
+    if (ch != CTRL('q') && ch != CTRL('c')) quit_warned = 0;
     switch (ch) {
-        case CTRL('q'): case CTRL('c'): return 1;
+        case CTRL('q'): case CTRL('c'):
+            if (conn == ONLINE || !sync_busy(&doc) || quit_warned) return 1;
+            set_status("Offline with unsent changes. Ctrl+Q again quits and loses them.");
+            quit_warned = 1;
+            return 0;
         case KEY_UP:    cy--; clamp_cursor(); break;
         case KEY_DOWN:  if (cy + 1 < doc.n) cy++; clamp_cursor(); break;
         case KEY_LEFT:
@@ -558,9 +707,9 @@ static int handle_key(int ch) {
         case KEY_DC: key_delete(); break;
         case '\t': accept_suggestion(); break;
         case CTRL('k'): key_kill_line(); break;
-        case CTRL('s'): send_line("SNAP"); break;
-        case CTRL('z'): send_line("UNDO"); break;
-        case CTRL('y'): send_line("REDO"); break;
+        case CTRL('s'): if (need_server()) send_line("SNAP"); break;
+        case CTRL('z'): if (need_server()) send_line("UNDO"); break;
+        case CTRL('y'): if (need_server()) send_line("REDO"); break;
         case CTRL('w'):
             send_line("WHO");
             ov_begin("Who is here (line numbers start at 0)", 0);
@@ -609,19 +758,22 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
     sock = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(PORT);
+    if (inet_pton(AF_INET, ip, &server_addr.sin_addr) != 1) {
         fprintf(stderr, "Invalid server address: %s\n", ip);
         return 1;
     }
-    if (sock < 0 || connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    if (sock < 0 || connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         perror("connect");
         return 1;
     }
+    limit_send_time();
+    last_heard = time(NULL);
+    make_session_id();
     sync_init(&doc);
+    sync_follow_cursor(&doc, &cy, &cx);
+    send_line("SESSION %s", session);
     if (name) send_line("LOGIN %s", name);
     if (want_doc) send_line("OPEN %s", want_doc);
 
@@ -650,29 +802,27 @@ int main(int argc, char **argv) {
     }
     set_status("Connected to %s. Ctrl+G for help.", ip);
 
-    int quit = 0, lost = 0;
+    int quit = 0;
     time_t last_who = time(NULL);
     while (!quit) {
-        /* send our next edit as soon as the previous one is acknowledged */
-        char *out = sync_take_outgoing(&doc);
-        if (out) {
-            send_all(sock, out, strlen(out));
-            free(out);
-        }
-        if (cy != last_cursor_sent && doc.loaded && !sync_busy(&doc) && doc.n > 0) {
+        check_connection();
+        if (conn == ONLINE) send_edits();      /* the next, once the last is acknowledged */
+        if (conn == ONLINE && cy != last_cursor_sent && doc.loaded && !sync_busy(&doc) && doc.n > 0) {
             send_line("CURSOR %d", cy);
             last_cursor_sent = cy;
         }
-        if (time(NULL) - last_who >= 5) {          /* refresh everyone's cursor */
+        if (conn == ONLINE && time(NULL) - last_who >= 5) {          /* refresh everyone's cursor */
             send_line("WHO");
             last_who = time(NULL);
         }
         draw();
 
-        struct pollfd fds[2] = { { 0, POLLIN, 0 }, { sock, POLLIN, 0 } };
+        struct pollfd fds[2] = { { 0, POLLIN, 0 }, { sock, conn == CONNECTING ? POLLOUT : POLLIN, 0 } };
         if (poll(fds, 2, 250) < 0 && errno != EINTR) break;
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            if (read_server() < 0) { lost = 1; break; }
+        if (conn == CONNECTING) {
+            if (fds[1].revents) finish_connecting();
+        } else if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (read_server() < 0) connection_lost();
         }
         int ch;
         while (!quit && (ch = getch()) != ERR) quit = handle_key(ch);
@@ -680,21 +830,18 @@ int main(int argc, char **argv) {
 
     /* Quitting with edits still on their way: give them a moment to arrive. */
     time_t give_up = time(NULL) + 3;
-    while (!lost && sync_busy(&doc) && time(NULL) < give_up) {
-        char *out = sync_take_outgoing(&doc);
-        if (out) {
-            send_all(sock, out, strlen(out));
-            free(out);
-        }
+    while (conn == ONLINE && !conn_failed && sync_busy(&doc) && time(NULL) < give_up) {
+        send_edits();
         struct pollfd fd = { sock, POLLIN, 0 };
-        if (poll(&fd, 1, 200) > 0 && read_server() < 0) lost = 1;
+        if (poll(&fd, 1, 200) > 0 && read_server() < 0) conn_failed = 1;
     }
 
     endwin();
-    if (lost) fprintf(stderr, "Disconnected from server.\n");
-    if (sync_busy(&doc)) fprintf(stderr, "Note: your last changes may not have reached the server.\n");
-    close(sock);
+    int unsent = sync_busy(&doc);
+    if (conn != ONLINE || conn_failed) fprintf(stderr, "Disconnected from server.\n");
+    if (unsent) fprintf(stderr, "Note: your last changes may not have reached the server.\n");
+    if (sock >= 0) close(sock);
     sync_free(&doc);
     ov_clear();
-    return lost;
+    return unsent;
 }

@@ -9,6 +9,9 @@
  *   sync_bot <name> <document> <edits> <seed> write <c>  the same on any line,
  *       also pressing Enter (SPLIT) and Backspace at the start of a line (JOIN)
  *
+ * With BOT_PORT set it connects to that port, and reconnects whenever the
+ * connection is lost, as the editor does; it goes on editing meanwhile.
+ *
  * Edits as fast as it can, waits until all its edits are acknowledged, prints
  * "DONE" and keeps listening; when stdin closes it prints its copy of the
  * document and exits.
@@ -19,6 +22,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -28,15 +32,71 @@ static DocSync d;
 static int sock;
 static char in[1 << 16];
 static size_t inlen;
-static int resyncs, dropped, loads, splits, joins;
+static int resyncs, dropped, loads, splits, joins, reconnects, lost, silent;
+static const char *name, *docn, *bot_port;
 static int cline, cursor;          /* typist modes: the cursor's line and column */
 
 static void sendl(const char *s) { send_all(sock, s, strlen(s)); }
 
+/* A connection can die without either end being told. Like the editor, ask
+ * something regularly and give up on a server that stays silent. */
+#define ASK_MS 500
+#define SILENCE_MS 2500
+static long last_heard, last_asked;
+
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+}
+
+static void hang_up(void) {
+    close(sock);
+    sock = -1;
+    inlen = 0;
+    sync_disconnected(&d);
+}
+
+static int dial(void) {
+    last_heard = last_asked = now_ms();
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { 0 };
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)(bot_port ? atoi(bot_port) : PORT));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(sock, (struct sockaddr *)&a, sizeof a) == 0) return 0;
+    close(sock);
+    sock = -1;
+    return -1;
+}
+
+static void reconnect(void) {
+    if (dial() < 0) return;                /* tried again by the next pump() */
+    char b[256];
+    snprintf(b, sizeof b, "SESSION s-%s\nLOGIN %s\nOPEN %s\nRESUME\n", name, name, docn);
+    sendl(b);
+    reconnects++;
+}
+
 static int pump(int ms) {
+    if (sock < 0) {
+        poll(NULL, 0, 5);
+        reconnect();
+        return 0;
+    }
+    if (bot_port && loads >= 2) {
+        long now = now_ms();
+        if (now - last_heard > SILENCE_MS) { silent++; hang_up(); return 0; }
+        if (now - last_asked > ASK_MS) { last_asked = now; sendl("WHO\n"); }
+    }
     struct pollfd f = { sock, POLLIN, 0 };
     if (poll(&f, 1, ms) <= 0) return 0;
     ssize_t r = recv(sock, in + inlen, sizeof(in) - 1 - inlen, 0);
+    if (r <= 0 && bot_port && loads >= 2) {
+        hang_up();
+        return 0;
+    }
+    last_heard = now_ms();
     if (r <= 0) { fprintf(stderr, "disconnected\n"); exit(2); }
     inlen += (size_t)r;
     size_t st = 0;
@@ -46,22 +106,8 @@ static int pump(int ms) {
         SyncEvent ev = sync_handle_line(&d, in + st);
         if (ev.kind == SYNC_EV_RESYNC) { resyncs++; sendl("GET\n"); }
         if (ev.kind == SYNC_EV_DROPPED) dropped++;
-        if (ev.kind == SYNC_EV_LOADED) loads++;
-        if (ev.kind == SYNC_EV_REMOTE) {                  /* like the editor's cursor */
-            if (ev.pos == cline && ev.type == CHAR_INSERT_OP && ev.col <= cursor) cursor += ev.len;
-            if (ev.pos == cline && ev.type == CHAR_DELETE_OP && ev.col < cursor) cursor--;
-            if (ev.pos == cline && ev.type == SPLIT_OP && ev.col <= cursor) {
-                cline++;
-                cursor -= ev.col;
-            } else if (ev.type == SPLIT_OP && ev.pos < cline) {
-                cline++;
-            } else if (ev.type == JOIN_OP && ev.pos + 1 == cline) {
-                cline--;
-                cursor += ev.col;
-            } else if (ev.type == JOIN_OP && ev.pos + 1 < cline) {
-                cline--;
-            }
-        }
+        if (ev.kind == SYNC_EV_LOADED) { loads++; lost += ev.dropped; }
+        if (ev.kind == SYNC_EV_REMOTE) sync_move_cursor(&ev, &cline, &cursor);
         st = (size_t)(nl - in) + 1;
     }
     memmove(in, in + st, inlen - st);
@@ -116,22 +162,20 @@ static void type_char(char c, int write) {
 
 int main(int argc, char **argv) {
     if (argc < 5) return 1;
-    const char *name = argv[1], *docn = argv[2];
+    name = argv[1];
+    docn = argv[2];
+    bot_port = getenv("BOT_PORT");
     int nops = atoi(argv[3]);
     srand((unsigned)atoi(argv[4]));
     int write = argc >= 7 && strcmp(argv[5], "write") == 0;
     char typist = (argc >= 7 && (write || strcmp(argv[5], "type") == 0)) ? argv[6][0] : 0;
 
     signal(SIGPIPE, SIG_IGN);
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in a = { 0 };
-    a.sin_family = AF_INET;
-    a.sin_port = htons(PORT);
-    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-    if (connect(sock, (struct sockaddr *)&a, sizeof a) < 0) { perror("connect"); return 1; }
+    if (dial() < 0) { perror("connect"); return 1; }
     sync_init(&d);
+    sync_follow_cursor(&d, &cline, &cursor);
     char b[256];
-    snprintf(b, sizeof b, "LOGIN %s\nOPEN %s\n", name, docn);
+    snprintf(b, sizeof b, "SESSION s-%s\nLOGIN %s\nOPEN %s\n", name, name, docn);
     sendl(b);
     while (loads < 2) pump(100);       /* 'default' on connect, then our document */
 
@@ -140,19 +184,21 @@ int main(int argc, char **argv) {
         else random_edit(name, i);
         flush_out();
         pump(rand() % 3);
+        if (bot_port) poll(NULL, 0, 3);     /* slow enough to be cut off while typing */
     }
-    while (sync_busy(&d)) { flush_out(); pump(50); }
+    while (sync_busy(&d) || d.offline || d.load_next_doc) { flush_out(); pump(50); }
     printf("DONE\n");
     fflush(stdout);
 
     for (;;) {                         /* keep in step until told to stop */
         struct pollfd f[2] = { { sock, POLLIN, 0 }, { 0, POLLIN, 0 } };
-        poll(f, 2, 100);
-        if (f[0].revents) pump(0);
+        poll(f, 2, sock < 0 ? 5 : 100);
+        if (sock < 0 || bot_port || f[0].revents) pump(0);
         if (f[1].revents) { char c; if (read(0, &c, 1) <= 0) break; }
     }
-    printf("REV %ld LINES %d RESYNCS %d DROPPED %d SPLITS %d JOINS %d\n", d.rev, d.n, resyncs, dropped,
-           splits, joins);
+    while (d.offline || d.load_next_doc) pump(50);
+    printf("REV %ld LINES %d RESYNCS %d DROPPED %d SPLITS %d JOINS %d RECONNECTS %d LOST %d SILENT %d\n", d.rev, d.n, resyncs, dropped,
+           splits, joins, reconnects, lost, silent);
     for (int i = 0; i < d.n; i++) printf("%s\n", d.lines[i]);
     sync_free(&d);
     close(sock);

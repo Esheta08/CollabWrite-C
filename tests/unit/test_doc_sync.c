@@ -10,10 +10,15 @@
  * interleavings. When everything has settled, every client's copy must equal
  * the server's text.
  *
- * Run twice: with every kind of edit (a SPLIT or JOIN meeting a whole-line
+ * Run with and without connections being cut. A cut loses everything still on
+ * its way in either direction; the client keeps editing offline, reconnects
+ * and merges. With connections cut and nothing ever deleted, the server must
+ * end up with every typed character exactly once: none lost, none doubled.
+ *
+ * Each of those runs twice: with every kind of edit (a SPLIT or JOIN meeting a whole-line
  * edit of the same lines makes a client reload, which is allowed), and with
  * only what the editor sends while typing (CINS, CDEL, SPLIT, JOIN), which
- * must never need a reload.
+ * must never need a reload unless the connection was cut.
  */
 #include "doc_sync.h"
 #include "ot.h"
@@ -41,6 +46,9 @@ static OtOp H[HMAX];
 static Q c2s[NC], s2c[NC];
 static DocSync cl[NC];
 static int resyncs, drops, acks, remotes, char_edits, splits, joins;
+static int cutting;              /* connections get cut */
+static long last_rev[NC];        /* the revision of each client's newest edit */
+static int cuts, offline_edits, merges, lost, typed;
 static int typing_only;          /* only CINS, CDEL, SPLIT and JOIN */
 
 static const char *nm(int t) {
@@ -145,6 +153,14 @@ static void s_process(int c) {
     char *m = qpop(&c2s[c]);
     if (!m) return;
     if (strcmp(m, "GET") == 0) { s_send_doc(c, 0); free(m); return; }
+    if (strcmp(m, "RESUME") == 0) {
+        char b[64];
+        snprintf(b, sizeof b, "RESUME %ld", last_rev[c]);
+        qpush(&s2c[c], b);
+        s_send_doc(c, 0);
+        free(m);
+        return;
+    }
     long base;
     char name[8];
     int off = 0;
@@ -176,6 +192,7 @@ static void s_process(int c) {
     char user[8];
     snprintf(user, sizeof user, "c%d", c);
     s_change(op, text, user, c);
+    last_rev[c] = Srev;
     free(m);
 }
 
@@ -185,6 +202,7 @@ static void c_consume(int c) {
     SyncEvent ev = sync_handle_line(&cl[c], m);
     if (ev.kind == SYNC_EV_RESYNC) { resyncs++; qpush(&c2s[c], "GET"); }
     if (ev.kind == SYNC_EV_ACKED) acks++;
+    if (ev.kind == SYNC_EV_LOADED && ev.merged) { merges++; lost += ev.dropped; }
     if (ev.kind == SYNC_EV_REMOTE) remotes++;
     free(m);
 }
@@ -198,6 +216,21 @@ static void c_send(int c) {
     }
 }
 
+/* Cut client c's connection, or reconnect it. */
+static void c_cut(int c) {
+    char *m;
+    if (!cl[c].offline) {
+        while ((m = qpop(&c2s[c]))) free(m);
+        while ((m = qpop(&s2c[c]))) free(m);
+        sync_disconnected(&cl[c]);
+        cuts++;
+    } else if (qlen(&c2s[c]) == 0) {          /* not reconnecting yet */
+        while ((m = qpop(&s2c[c]))) free(m);  /* sent while nobody was connected */
+        s_send_doc(c, 1);                     /* the server's greeting, to be ignored */
+        qpush(&c2s[c], "RESUME");
+    }
+}
+
 static int counter;
 
 /* A line to edit: usually one of the first three, so edits collide. */
@@ -207,7 +240,8 @@ static int pick_line(int n) {
 
 static void c_edit(int c) {
     DocSync *d = &cl[c];
-    if (!d->loaded || d->load_next_doc) return;
+    if (!sync_editable(d)) return;
+    if (d->offline) offline_edits++;
     char text[32];
     int r = rand() % 24, n = d->n;
     if (typing_only && r >= 17) r = rand() % 17;
@@ -222,13 +256,13 @@ static void c_edit(int c) {
     }
     if (n > 0 && r < 17) {                        /* typing within a line */
         int line = pick_line(n), len = (int)strlen(d->lines[line]);
-        if (len > 0 && (r < 4 || len > 40)) {
+        if (len > 0 && (r < 4 || len > 40) && !(typing_only && cutting)) {
             sync_delete_char(d, line, rand() % len);
         } else {
             int k = 1 + rand() % 3;
             for (int i = 0; i < k; i++) text[i] = (char)('a' + c * 5 + rand() % 5);
             text[k] = '\0';
-            sync_insert_text(d, line, rand() % (len + 1), text);
+            if (sync_insert_text(d, line, rand() % (len + 1), text) == 0) typed += k;
         }
         char_edits++;
         return;
@@ -264,7 +298,12 @@ static void s_spontaneous(void) {
     else {
         op.line = pick_line(Sn);
         int len = (int)strlen(S[op.line]);
-        if (r == 3 || len == 0) { op.type = CHAR_INSERT_OP; op.col = rand() % (len + 1); strcpy(text, "Z"); }
+        if (r == 3 || len == 0 || (typing_only && cutting)) {
+            op.type = CHAR_INSERT_OP;
+            op.col = rand() % (len + 1);
+            strcpy(text, "Z");
+            typed++;
+        }
         else { op.type = CHAR_DELETE_OP; op.col = rand() % len; }
     }
     s_change(op, text, "srv", -1);
@@ -273,6 +312,7 @@ static void s_spontaneous(void) {
 static int run(int trials) {
     int bad = 0;
     resyncs = drops = acks = remotes = char_edits = splits = joins = 0;
+    cuts = offline_edits = merges = lost = 0;
     for (int t = 0; t < trials; t++) {
         srand(t + 1);
         for (int i = 0; i < Sn; i++) free(S[i]);
@@ -284,15 +324,18 @@ static int run(int trials) {
             OtOp op = { INSERT_OP, i, 0, 0 };
             s_apply(&op, "hello");
         }
+        typed = 5 * initial;
         for (int c = 0; c < NC; c++) {
             c2s[c].h = c2s[c].t = 0;
             s2c[c].h = s2c[c].t = 0;
             sync_init(&cl[c]);
+            last_rev[c] = 0;
             s_send_doc(c, 1);
         }
         int steps = 50 + rand() % 400;
         for (int s = 0; s < steps; s++) {
             int r = rand() % 100, c = rand() % NC;
+            if (cutting && rand() % (cl[c].offline ? 12 : 25) == 0) c_cut(c);
             if (r < 35) c_edit(c);
             else if (r < 55) c_send(c);
             else if (r < 78) s_process(c);
@@ -302,6 +345,7 @@ static int run(int trials) {
         for (int guard = 0; guard < 100000; guard++) {   /* let everything settle */
             int active = 0;
             for (int c = 0; c < NC; c++) {
+                if (cl[c].offline && !qlen(&c2s[c])) { c_cut(c); active = 1; }
                 c_send(c);
                 while (qlen(&c2s[c])) { s_process(c); active = 1; }
                 while (qlen(&s2c[c])) { c_consume(c); active = 1; }
@@ -309,9 +353,15 @@ static int run(int trials) {
             }
             if (!active) break;
         }
+        int chars = 0;
+        for (int i = 0; i < Sn; i++) chars += (int)strlen(S[i]);
+        if (cutting && typing_only && chars != typed) {
+            if (bad++ < 5) printf("trial %d: %d characters typed, %d in the document\n", t, typed, chars);
+        }
         for (int c = 0; c < NC; c++) {
-            int same = cl[c].n == Sn && cl[c].rev == Srev;
-            for (int i = 0; same && i < Sn; i++) same = strcmp(cl[c].lines[i], S[i]) == 0;
+            int same = cl[c].n == Sn && cl[c].rev == Srev && cl[c].base.n == Sn && !sync_busy(&cl[c]);
+            for (int i = 0; same && i < Sn; i++)
+                same = strcmp(cl[c].lines[i], S[i]) == 0 && strcmp(cl[c].base.lines[i], S[i]) == 0;
             if (!same) {
                 if (bad < 5) {
                     printf("trial %d: client %d differs (n=%d vs %d, rev %ld vs %ld)\n",
@@ -334,6 +384,9 @@ static int run(int trials) {
            "%d remote changes applied, %d dropped, %d resyncs, %d mismatches\n",
            typing_only ? "typing only" : "all edits", trials, char_edits, splits, joins, acks,
            remotes, drops, resyncs, bad);
+    if (cutting)
+        printf("    %d connections cut, %d edits made offline, %d merges, %d unsent edits dropped\n",
+               cuts, offline_edits, merges, lost);
     return bad + (splits == 0) + (joins == 0);
 }
 
@@ -378,5 +431,11 @@ int main(int argc, char **argv) {
     bad += run(trials);
     typing_only = 1;
     bad += run(trials);
-    return bad != 0 || resyncs != 0;      /* typing never needs a reload */
+    bad += resyncs;                       /* typing never needs a reload */
+    cutting = 1;
+    typing_only = 0;
+    bad += run(trials);
+    typing_only = 1;
+    bad += run(trials) + lost;            /* typing is never dropped */
+    return bad != 0;
 }

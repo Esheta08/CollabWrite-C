@@ -34,14 +34,20 @@ int storage_load_doc(int doc_id, TextBuffer *tb, long *rev);
  * or -1 on error (in which case nothing was changed).
  *   type     : INSERT_OP, DELETE_OP, UPDATE_OP, SPLIT_OP or JOIN_OP (see editoperation.h)
  *   user     : who made the edit; also stored as the line's author
+ *   session  : the editor session an @rev edit came from, or NULL
  *   source   : "edit", "undo", "redo" (or "restore", via storage_restore)
  *   old_text : the line's text before the edit (NULL for an insert)
  *   new_text : the line's text after the edit  (NULL for a delete)
  *              SPLIT: old_text is the whole line, new_text the part it keeps;
  *              JOIN:  old_text is line pos, new_text it with line pos + 1 appended
  */
-long storage_record_edit(int doc_id, const char *user, const char *source,
+long storage_record_edit(int doc_id, const char *user, const char *session, const char *source,
                          int type, int pos, const char *old_text, const char *new_text);
+
+/* The revision made by the newest edit saved with this session, 0 if none, -1
+ * on error. Saved together with the edit itself, so an editor that lost its
+ * connection can find out for certain whether its last edit was applied. */
+long storage_last_session_rev(int doc_id, const char *session);
 
 /* "DOCS <n>\n" then one "<name> <lines> lines, rev <rev>\n" per document.
  * Caller frees. NULL on error. */

@@ -17,7 +17,7 @@ server: $(COMMON) $(SRC)/storage.c $(SRC)/server.c $(HEADERS)
 client: $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c $(HEADERS)
 	$(CC) $(CFLAGS) $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c -o $@
 
-EDITOR_SRC = $(SRC)/editor.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/network.c
+EDITOR_SRC = $(SRC)/editor.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c $(SRC)/network.c
 
 editor: $(EDITOR_SRC) $(HEADERS)
 	$(CC) $(CFLAGS) $(EDITOR_SRC) -o $@ -lncurses
@@ -37,11 +37,11 @@ $(TEST_BIN)/test_diff: tests/unit/test_diff.c $(SRC)/diff.c $(HEADERS) | $(TEST_
 $(TEST_BIN)/test_ot: tests/unit/test_ot.c $(SRC)/ot.c $(HEADERS) | $(TEST_BIN)
 	$(CC) $(CFLAGS) tests/unit/test_ot.c $(SRC)/ot.c -o $@
 
-$(TEST_BIN)/test_doc_sync: tests/unit/test_doc_sync.c $(SRC)/doc_sync.c $(SRC)/ot.c $(HEADERS) | $(TEST_BIN)
-	$(CC) $(CFLAGS) tests/unit/test_doc_sync.c $(SRC)/doc_sync.c $(SRC)/ot.c -o $@
+$(TEST_BIN)/test_doc_sync: tests/unit/test_doc_sync.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c $(HEADERS) | $(TEST_BIN)
+	$(CC) $(CFLAGS) tests/unit/test_doc_sync.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c -o $@
 
-$(TEST_BIN)/sync_bot: tests/helpers/sync_bot.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/network.c $(HEADERS) | $(TEST_BIN)
-	$(CC) $(CFLAGS) tests/helpers/sync_bot.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/network.c -o $@
+$(TEST_BIN)/sync_bot: tests/helpers/sync_bot.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c $(SRC)/network.c $(HEADERS) | $(TEST_BIN)
+	$(CC) $(CFLAGS) tests/helpers/sync_bot.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c $(SRC)/network.c -o $@
 
 test: test-build
 	python3 tests/run_tests.py

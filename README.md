@@ -37,12 +37,13 @@ python3 tests/run_tests.py editor revisions   # only tests whose name contains a
 `tests/unit` holds C tests of the line diff, the OT rules (random cases for line, character
 and split/join edits, checked against line and character identities, plus a check that the
 server's and the clients' rules give the same text for every pair of edits) and the editor's
-sync module (random interleavings of four editors and a simulated server, which must all end
-with the same text). `tests/integration` holds Python scripts that start a real server on port 12345 with
+sync module (random interleavings of four editors and a simulated server, also with connections
+being cut, which must all end with the same text and every typed character exactly once). `tests/integration` holds Python scripts that start a real server on port 12345 with
 a database in a temporary folder: documents and storage, users and presence, versions, revisions
 and conflicts, a client that stops reading, sync bots editing at once (including four typing into
 one line, and four typing, pressing Enter and joining lines in one document, where no keystroke
-may be lost), and the full-screen editor driven through a pseudo-terminal. Each test also fails if the server's log has a sanitizer report.
+may be lost), bots and the editor losing their connections while the server is killed and
+restarted, and the full-screen editor driven through a pseudo-terminal. Each test also fails if the server's log has a sanitizer report.
 
 The tests need Python 3 and a free port 12345, so stop any server you are running first.
 GitHub Actions (`.github/workflows/tests.yml`) runs all three variants on Linux and
@@ -90,7 +91,17 @@ of the document, so typing never waits for the network: `SourceCode/doc_sync.c` 
 edits at once, combines keystrokes that are still waiting to be sent, sends them one at a time
 as `@<rev>` edits, and adjusts incoming changes against the ones still on their way, using the
 mirror image of the server's rules, so every copy ends up with the same text. If it ever finds
-itself out of step it reloads the document with `GET`.
+itself out of step it reloads the document with `GET` and merges what you typed meanwhile.
+
+**Losing the connection.** If the server stops or the network fails, the title bar shows
+"OFFLINE" with the number of unsent changes, and you can go on typing. The editor keeps trying to
+reconnect (after 1, 2, 4 ... at most 10 seconds), also when the server has gone silent for 15
+seconds without closing the connection. Once back, it compares the document with the last text
+it had from the server, adjusts your unsent changes to what others did meanwhile, and sends them.
+Each change is applied exactly once, even if the connection broke while one was on its way.
+Text you typed on a line that someone deleted meanwhile is kept, at the start of the line after it.
+Undo, saving versions and other commands need the server. Unsent changes exist only in the
+running editor: Ctrl+Q asks before losing them.
 
 ## Documents and storage
 
@@ -178,7 +189,7 @@ at the same moment stays on its side of the break:
   joined is dropped;
 - a `DEL` or `UPD` of a line that was split or joined, and a `SPLIT` or `JOIN` of a line that
   was deleted or replaced, are dropped (an editor that already made such an edit reloads the
-  document, losing what it had not sent yet). So is a `JOIN` of two lines that someone inserted
+  document and merges it, with anything else it had not sent yet). So is a `JOIN` of two lines that someone inserted
   a line between.
 
 Example: both see `hello world` at revision 1. Bob presses Enter after `hello` (`@1 SPLIT 0 5`).
@@ -230,6 +241,8 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `LIST` | `DOCS <count>` then one `<name> <lines> lines, rev <rev>` per document |
 | `HISTORY [n]` | `HISTORY <count>` then up to n changes (default 10, max 100), newest first |
 | `LOGIN <name>` | `WELCOME <name>`; others in the document get `RENAME <old> <new>` |
+| `SESSION <id>` | `SESSION ok`. Names this editor session (1-64 letters, digits, `_`, `-`, `.`; use a random one). Any older connection with the same id is closed, and its edits are no longer accepted |
+| `RESUME` | `RESUME <rev>`, then the document as for `GET`. `<rev>` is the revision of this session's last `@<rev>` edit in this document (0 if none), so a client that lost its connection can tell whether its last edit was applied. Also works after a server restart |
 | `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
 | `CURSOR <line>` | others in the document get `CURSOR <user> <line>` |
 | `BLAME` | `BLAME <count>` then `<line> <author> <date> <time> \| <text>` for every line |
@@ -252,8 +265,11 @@ Text that is not a command is not sent; the client shows completions for its las
 ## Current limitations
 
 - A whole-line edit (`DEL`, `UPD`, or `UNDO`/`REDO`/`RESTORE`) of a line that someone is splitting
-  or joining at that moment makes that person's editor reload the document, losing the
-  keystrokes it had not sent yet. Typing, Enter and Backspace among themselves always merge.
+  or joining at that moment makes that person's editor reload the document. Nothing typed is
+  lost, but the merge is worked out by comparing texts, so it can place text differently than a
+  live merge would. The same goes for merging after a lost connection.
+- If the editor and the server are both stopped before the editor has reconnected, its unsent
+  changes are gone: they are not saved to disk.
 - Two `UPD`s of the same line are resolved by keeping the later one.
 - The server learns new words for autocomplete only from whole-line edits (`INS`, `UPD`), so
   half-typed words don't end up in the dictionary.
