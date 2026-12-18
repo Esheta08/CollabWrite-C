@@ -6,6 +6,8 @@
  *   sync_bot <name> <document> <edits> <seed> type <c>   types the character c
  *       into line 0 at its own cursor, which it moves around now and then
  *       (and keeps on the same text when others type before it)
+ *   sync_bot <name> <document> <edits> <seed> write <c>  the same on any line,
+ *       also pressing Enter (SPLIT) and Backspace at the start of a line (JOIN)
  *
  * Edits as fast as it can, waits until all its edits are acknowledged, prints
  * "DONE" and keeps listening; when stdin closes it prints its copy of the
@@ -26,8 +28,8 @@ static DocSync d;
 static int sock;
 static char in[1 << 16];
 static size_t inlen;
-static int resyncs, dropped, loads;
-static int cursor;                 /* typist mode: column in line 0 */
+static int resyncs, dropped, loads, splits, joins;
+static int cline, cursor;          /* typist modes: the cursor's line and column */
 
 static void sendl(const char *s) { send_all(sock, s, strlen(s)); }
 
@@ -45,9 +47,20 @@ static int pump(int ms) {
         if (ev.kind == SYNC_EV_RESYNC) { resyncs++; sendl("GET\n"); }
         if (ev.kind == SYNC_EV_DROPPED) dropped++;
         if (ev.kind == SYNC_EV_LOADED) loads++;
-        if (ev.kind == SYNC_EV_REMOTE && ev.pos == 0) {   /* like the editor's cursor */
-            if (ev.type == CHAR_INSERT_OP && ev.col <= cursor) cursor += ev.len;
-            if (ev.type == CHAR_DELETE_OP && ev.col < cursor) cursor--;
+        if (ev.kind == SYNC_EV_REMOTE) {                  /* like the editor's cursor */
+            if (ev.pos == cline && ev.type == CHAR_INSERT_OP && ev.col <= cursor) cursor += ev.len;
+            if (ev.pos == cline && ev.type == CHAR_DELETE_OP && ev.col < cursor) cursor--;
+            if (ev.pos == cline && ev.type == SPLIT_OP && ev.col <= cursor) {
+                cline++;
+                cursor -= ev.col;
+            } else if (ev.type == SPLIT_OP && ev.pos < cline) {
+                cline++;
+            } else if (ev.type == JOIN_OP && ev.pos + 1 == cline) {
+                cline--;
+                cursor += ev.col;
+            } else if (ev.type == JOIN_OP && ev.pos + 1 < cline) {
+                cline--;
+            }
         }
         st = (size_t)(nl - in) + 1;
     }
@@ -70,18 +83,35 @@ static void random_edit(const char *name, int i) {
         if (len > 0 && (r < 12 || len > 60)) sync_delete_char(&d, line, rand() % len);
         else sync_insert_text(&d, line, rand() % (len + 1), r % 2 ? "xy" : "z");
     }
+    else if (n > 0 && r < 48) {                     /* Enter in one of the first lines */
+        int line = rand() % (n < 3 ? n : 3);
+        sync_split_line(&d, line, rand() % ((int)strlen(d.lines[line]) + 1));
+    }
+    else if (n > 1 && r < 54) sync_join_lines(&d, rand() % (n - 1 < 3 ? n - 1 : 3));
     else if (n == 0 || r < 65) sync_local(&d, INSERT_OP, rand() % (n + 1), t);
     else if (r < 78) sync_local(&d, DELETE_OP, rand() % n, NULL);
     else if (r < 97) sync_local(&d, UPDATE_OP, rand() % n, t);
     else sendl(rand() % 2 ? "UNDO\n" : "REDO\n");
 }
 
-static void type_char(char c) {
+static void type_char(char c, int write) {
     if (d.n == 0) return;
-    int len = (int)strlen(d.lines[0]);
+    if (write && rand() % 12 == 0) cline = rand() % d.n;
+    if (cline >= d.n) cline = d.n - 1;
+    int len = (int)strlen(d.lines[cline]);
     if (cursor > len || rand() % 8 == 0) cursor = rand() % (len + 1);
+    int r = rand() % 100;
+    if (write && r < 10) {                          /* Enter */
+        if (sync_split_line(&d, cline, cursor) == 0) { splits++; cline++; cursor = 0; }
+        return;
+    }
+    if (write && r < 16 && cline > 0) {             /* Backspace at the start of the line */
+        int plen = (int)strlen(d.lines[cline - 1]);
+        if (sync_join_lines(&d, cline - 1) == 0) { joins++; cline--; cursor = plen; }
+        return;
+    }
     char s[2] = { c, 0 };
-    if (sync_insert_text(&d, 0, cursor, s) == 0) cursor++;
+    if (sync_insert_text(&d, cline, cursor, s) == 0) cursor++;
 }
 
 int main(int argc, char **argv) {
@@ -89,7 +119,8 @@ int main(int argc, char **argv) {
     const char *name = argv[1], *docn = argv[2];
     int nops = atoi(argv[3]);
     srand((unsigned)atoi(argv[4]));
-    char typist = (argc >= 7 && strcmp(argv[5], "type") == 0) ? argv[6][0] : 0;
+    int write = argc >= 7 && strcmp(argv[5], "write") == 0;
+    char typist = (argc >= 7 && (write || strcmp(argv[5], "type") == 0)) ? argv[6][0] : 0;
 
     signal(SIGPIPE, SIG_IGN);
     sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -105,7 +136,7 @@ int main(int argc, char **argv) {
     while (loads < 2) pump(100);       /* 'default' on connect, then our document */
 
     for (int i = 0; i < nops; i++) {
-        if (typist) type_char(typist);
+        if (typist) type_char(typist, write);
         else random_edit(name, i);
         flush_out();
         pump(rand() % 3);
@@ -120,7 +151,8 @@ int main(int argc, char **argv) {
         if (f[0].revents) pump(0);
         if (f[1].revents) { char c; if (read(0, &c, 1) <= 0) break; }
     }
-    printf("REV %ld LINES %d RESYNCS %d DROPPED %d\n", d.rev, d.n, resyncs, dropped);
+    printf("REV %ld LINES %d RESYNCS %d DROPPED %d SPLITS %d JOINS %d\n", d.rev, d.n, resyncs, dropped,
+           splits, joins);
     for (int i = 0; i < d.n; i++) printf("%s\n", d.lines[i]);
     sync_free(&d);
     close(sock);

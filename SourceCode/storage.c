@@ -9,8 +9,23 @@
 #include <string.h>
 
 /* 1: initial; 2: lines.author, lines.updated_at;
- * 3: versions table, documents.current_vid, 'restore' operations */
-#define SCHEMA_VERSION 3
+ * 3: versions table, documents.current_vid, 'restore' operations;
+ * 4: 'SPLIT' and 'JOIN' operations */
+#define SCHEMA_VERSION 4
+
+/* The operations log: one row per change, numbered per document. */
+#define OPERATIONS_COLUMNS \
+    "  doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE," \
+    "  rev      INTEGER NOT NULL," \
+    "  user     TEXT," \
+    "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo','restore'))," \
+    "  type     TEXT NOT NULL CHECK (type IN ('INS','DEL','UPD','SPLIT','JOIN'))," \
+    "  position INTEGER NOT NULL," \
+    "  old_text TEXT," \
+    "  new_text TEXT," \
+    "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now'))," \
+    "  PRIMARY KEY (doc_id, rev)" \
+    ");"
 
 static sqlite3 *db = NULL;
 static pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -32,19 +47,10 @@ static const char *SCHEMA =
     "  updated_at INTEGER,"           /* when (unix time) */
     "  PRIMARY KEY (doc_id, line_no)"
     ");"
-    /* Append-only log: one row per change, numbered per document. */
-    "CREATE TABLE IF NOT EXISTS operations ("
-    "  doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
-    "  rev      INTEGER NOT NULL,"
-    "  user     TEXT,"
-    "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo','restore')),"
-    "  type     TEXT NOT NULL CHECK (type IN ('INS','DEL','UPD')),"
-    "  position INTEGER NOT NULL,"
-    "  old_text TEXT,"
-    "  new_text TEXT,"
-    "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
-    "  PRIMARY KEY (doc_id, rev)"
-    ");"
+    /* Append-only log: one row per change, numbered per document. For SPLIT,
+     * old_text is the line and new_text its first part; for JOIN, old_text is
+     * the first line and new_text the two joined. */
+    "CREATE TABLE IF NOT EXISTS operations (" OPERATIONS_COLUMNS
     /* Saved versions. parent_vid makes them a tree: restoring an old version
      * and saving again starts a new branch. */
     "CREATE TABLE IF NOT EXISTS versions ("
@@ -176,20 +182,12 @@ static int migrate(void) {
             failed = exec("ALTER TABLE lines ADD COLUMN author TEXT;") < 0 ||
                      exec("ALTER TABLE lines ADD COLUMN updated_at INTEGER;") < 0;
         if (!failed && v < 3)
+            failed = exec("ALTER TABLE documents ADD COLUMN current_vid INTEGER;") < 0;
+        if (!failed && v < 4)
             /* SQLite cannot change a CHECK constraint in place, so rebuild the
-             * operations table to allow the new 'restore' source. */
-            failed = exec("ALTER TABLE documents ADD COLUMN current_vid INTEGER;") < 0 ||
-                     exec("CREATE TABLE operations_new ("
-                          "  doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
-                          "  rev      INTEGER NOT NULL,"
-                          "  user     TEXT,"
-                          "  source   TEXT NOT NULL CHECK (source IN ('edit','undo','redo','restore')),"
-                          "  type     TEXT NOT NULL CHECK (type IN ('INS','DEL','UPD')),"
-                          "  position INTEGER NOT NULL,"
-                          "  old_text TEXT,"
-                          "  new_text TEXT,"
-                          "  ts       INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
-                          "  PRIMARY KEY (doc_id, rev));") < 0 ||
+             * operations table to allow the new values ('restore' in v3,
+             * 'SPLIT' and 'JOIN' in v4). */
+            failed = exec("CREATE TABLE operations_new (" OPERATIONS_COLUMNS) < 0 ||
                      exec("INSERT INTO operations_new SELECT * FROM operations;") < 0 ||
                      exec("DROP TABLE operations;") < 0 ||
                      exec("ALTER TABLE operations_new RENAME TO operations;") < 0;
@@ -341,6 +339,8 @@ static const char *type_name(int type) {
         case INSERT_OP: return "INS";
         case DELETE_OP: return "DEL";
         case UPDATE_OP: return "UPD";
+        case SPLIT_OP:  return "SPLIT";
+        case JOIN_OP:   return "JOIN";
     }
     return NULL;
 }
@@ -353,6 +353,33 @@ static void rollback(void) {
 
 /* Apply one line edit and log it. Caller holds db_mutex and has a transaction
  * open. Returns the new revision, or -1 (caller rolls back). */
+static int insert_line(int doc_id, int pos, const char *text, const char *user) {
+    if (shift_lines(doc_id, pos, +1) < 0) return -1;
+    sqlite3_stmt *s = prep(ST_INSERT_LINE);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, pos);
+    sqlite3_bind_text(s, 3, text, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
+    return step_one_row(s);
+}
+
+static int delete_line(int doc_id, int pos) {
+    sqlite3_stmt *s = prep(ST_DELETE_LINE);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, pos);
+    if (step_one_row(s) < 0) return -1;
+    return shift_lines(doc_id, pos + 1, -1);
+}
+
+static int update_line(int doc_id, int pos, const char *text, const char *user) {
+    sqlite3_stmt *s = prep(ST_UPDATE_LINE);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int(s, 2, pos);
+    sqlite3_bind_text(s, 3, text, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
+    return step_one_row(s);
+}
+
 static long record_edit_tx(int doc_id, const char *user, const char *source,
                            int type, int pos, const char *old_text, const char *new_text) {
     const char *tname = type_name(type);
@@ -361,28 +388,20 @@ static long record_edit_tx(int doc_id, const char *user, const char *source,
     sqlite3_stmt *s;
     switch (type) {
         case INSERT_OP:
-            if (shift_lines(doc_id, pos, +1) < 0) return -1;
-            s = prep(ST_INSERT_LINE);
-            sqlite3_bind_int(s, 1, doc_id);
-            sqlite3_bind_int(s, 2, pos);
-            sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
-            if (step_one_row(s) < 0) return -1;
+            if (insert_line(doc_id, pos, new_text, user) < 0) return -1;
             break;
         case DELETE_OP:
-            s = prep(ST_DELETE_LINE);
-            sqlite3_bind_int(s, 1, doc_id);
-            sqlite3_bind_int(s, 2, pos);
-            if (step_one_row(s) < 0) return -1;
-            if (shift_lines(doc_id, pos + 1, -1) < 0) return -1;
+            if (delete_line(doc_id, pos) < 0) return -1;
             break;
         case UPDATE_OP:
-            s = prep(ST_UPDATE_LINE);
-            sqlite3_bind_int(s, 1, doc_id);
-            sqlite3_bind_int(s, 2, pos);
-            sqlite3_bind_text(s, 3, new_text, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(s, 4, user, -1, SQLITE_TRANSIENT);
-            if (step_one_row(s) < 0) return -1;
+            if (update_line(doc_id, pos, new_text, user) < 0) return -1;
+            break;
+        case SPLIT_OP:                   /* new_text is the start of old_text */
+            if (update_line(doc_id, pos, new_text, user) < 0 ||
+                insert_line(doc_id, pos + 1, old_text + strlen(new_text), user) < 0) return -1;
+            break;
+        case JOIN_OP:
+            if (update_line(doc_id, pos, new_text, user) < 0 || delete_line(doc_id, pos + 1) < 0) return -1;
             break;
     }
 
@@ -612,6 +631,8 @@ char *storage_history(int doc_id, int limit) {
                       type, sqlite3_column_int(s, 5));
             if (strcmp(type, "INS") == 0)      sb_printf(&body, " %s\n", new_text ? new_text : "");
             else if (strcmp(type, "DEL") == 0) sb_printf(&body, " (was: %s)\n", old_text ? old_text : "");
+            else if (strcmp(type, "SPLIT") == 0)
+                sb_printf(&body, " at %d (was: %s)\n", new_text ? (int)strlen(new_text) : 0, old_text ? old_text : "");
             else sb_printf(&body, " %s (was: %s)\n", new_text ? new_text : "", old_text ? old_text : "");
             count++;
         }

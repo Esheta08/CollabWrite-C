@@ -7,7 +7,7 @@
  *
  *   - Local edits are applied to the local copy at once and queued.
  *   - Exactly one queued edit is "in flight" at a time, sent as
- *     "@<rev> INS|DEL|UPD ..." where rev is the newest server revision this
+ *     "@<rev> INS|DEL|UPD|... ..." where rev is the newest server revision this
  *     copy has seen. The server answers with ACK (applied) or
  *     "CONFLICT dropped" (not applied), and only then is the next one sent.
  *   - A change from another user (APPLY) was applied by the server *before*
@@ -20,14 +20,14 @@
  * sync_handle_line(), send what sync_take_outgoing() returns.
  */
 
-#include "ot.h"              /* INSERT_OP ... CHAR_DELETE_OP */
+#include "ot.h"              /* INSERT_OP ... CHAR_DELETE_OP, SPLIT_OP, JOIN_OP */
 
 #define SYNC_NOOP (-1)       /* an edit cancelled by someone else's change */
 
 typedef struct {
-    int type;                /* INSERT_OP ... CHAR_DELETE_OP, or SYNC_NOOP */
+    int type;                /* INSERT_OP ... JOIN_OP, or SYNC_NOOP */
     int pos;                 /* line */
-    int col;                 /* CINS/CDEL: column */
+    int col;                 /* CINS/CDEL/SPLIT: column; JOIN: length of line pos */
     char *text;              /* INS/UPD: the line; CINS: the inserted text */
 } SyncOp;
 
@@ -70,6 +70,13 @@ int sync_insert_text(DocSync *s, int line, int col, const char *text);
 /* Delete the character at column `col` of line `line`. */
 int sync_delete_char(DocSync *s, int line, int col);
 
+/* Break line `line` at column `col`: the rest becomes a new line after it
+ * (Enter). Text others type on either side stays on its side. */
+int sync_split_line(DocSync *s, int line, int col);
+
+/* Append line `line` + 1 to line `line` (Backspace at the start of a line). */
+int sync_join_lines(DocSync *s, int line);
+
 /* If nothing is in flight and something is queued, start sending the next
  * edit: returns a malloc'd "@rev ...\n" line for the server (caller frees and
  * sends it). Otherwise NULL. */
@@ -96,7 +103,8 @@ typedef struct {
     SyncEventKind kind;
     int type, pos;       /* SYNC_EV_REMOTE: the change as made to the local copy
                             (type SYNC_NOOP if it turned out to change nothing) */
-    int col, len;        /* for CINS/CDEL: column, and CINS's number of characters */
+    int col, len;        /* CINS/CDEL/SPLIT: column; CINS: number of characters;
+                            JOIN: col is where line pos + 1 now starts in line pos */
     const char *user;    /* SYNC_EV_REMOTE: who made it (points into the line) */
 } SyncEvent;
 

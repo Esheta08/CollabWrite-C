@@ -23,6 +23,8 @@ LineNode* createLineNode(const char *text);
 void insertLine(TextBuffer *buffer, int position, const char *text);
 void deleteLine(TextBuffer *buffer, int position);
 void updateLine(TextBuffer *buffer, int position, const char *newText);
+void splitLine(TextBuffer *buffer, int position, int col);   /* text from col on becomes the next line */
+void joinLines(TextBuffer *buffer, int position);            /* append the next line to this one */
 void printBuffer(TextBuffer *buffer);
 void freeBuffer(TextBuffer *buffer);
 /* Undo/redo return the operation that was undone/redone (owned by the buffer,

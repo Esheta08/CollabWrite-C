@@ -198,7 +198,314 @@ static int char_properties(void) {
     return fails;
 }
 
+/*
+ * Convergence. A client has applied its edit L; the server applied R first.
+ * The server applies L adjusted with ot_transform_op, the client applies R
+ * adjusted with ot_transform_remote. Both must end with the same text, for
+ * every pair of the seven kinds of edit. (OT_RESYNC is allowed only where a
+ * SPLIT or JOIN meets a whole-line edit of the same lines.) A JOIN's column
+ * must still be the length of its first line wherever it is applied.
+ */
+#define ML 12
+#define MC 40
+typedef struct { int n, len[ML], ch[ML][MC]; } Lines;
+
+/* The text an INS, UPD or CINS made with this tag carries. */
+static int content_len(const OtOp *o, int tag) {
+    return o->type == CHAR_INSERT_OP ? o->len : tag % 3;
+}
+
+static int lines_apply(Lines *d, const OtOp *o, int tag) {
+    int p = o->line, c = o->col, add = content_len(o, tag);
+    switch (o->type) {
+        case INSERT_OP:
+            if (p < 0 || p > d->n || d->n == ML) return 0;
+            memmove(d->len + p + 1, d->len + p, sizeof(int) * (size_t)(d->n - p));
+            memmove(d->ch + p + 1, d->ch + p, sizeof(d->ch[0]) * (size_t)(d->n - p));
+            d->n++;
+            /* fall through: set its text */
+        case UPDATE_OP:
+            if (p < 0 || p >= d->n) return 0;
+            d->len[p] = add;
+            for (int i = 0; i < add; i++) d->ch[p][i] = tag * 100 + i;
+            return 1;
+        case DELETE_OP:
+            if (p < 0 || p >= d->n) return 0;
+            memmove(d->len + p, d->len + p + 1, sizeof(int) * (size_t)(d->n - p - 1));
+            memmove(d->ch + p, d->ch + p + 1, sizeof(d->ch[0]) * (size_t)(d->n - p - 1));
+            d->n--;
+            return 1;
+        case CHAR_INSERT_OP:
+            if (p < 0 || p >= d->n || c < 0 || c > d->len[p] || d->len[p] + add > MC) return 0;
+            memmove(d->ch[p] + c + add, d->ch[p] + c, sizeof(int) * (size_t)(d->len[p] - c));
+            for (int i = 0; i < add; i++) d->ch[p][c + i] = tag * 100 + i;
+            d->len[p] += add;
+            return 1;
+        case CHAR_DELETE_OP:
+            if (p < 0 || p >= d->n || c < 0 || c >= d->len[p]) return 0;
+            memmove(d->ch[p] + c, d->ch[p] + c + 1, sizeof(int) * (size_t)(d->len[p] - c - 1));
+            d->len[p]--;
+            return 1;
+        case SPLIT_OP: {
+            if (p < 0 || p >= d->n || c < 0 || c > d->len[p] || d->n == ML) return 0;
+            int right[MC], rn = d->len[p] - c;
+            memcpy(right, d->ch[p] + c, sizeof(int) * (size_t)rn);
+            d->len[p] = c;
+            memmove(d->len + p + 2, d->len + p + 1, sizeof(int) * (size_t)(d->n - p - 1));
+            memmove(d->ch + p + 2, d->ch + p + 1, sizeof(d->ch[0]) * (size_t)(d->n - p - 1));
+            d->n++;
+            d->len[p + 1] = rn;
+            memcpy(d->ch[p + 1], right, sizeof(int) * (size_t)rn);
+            return 1;
+        }
+        case JOIN_OP:
+            if (p < 0 || p + 1 >= d->n || c != d->len[p] || c + d->len[p + 1] > MC) return 0;
+            memcpy(d->ch[p] + c, d->ch[p + 1], sizeof(int) * (size_t)d->len[p + 1]);
+            d->len[p] += d->len[p + 1];
+            memmove(d->len + p + 1, d->len + p + 2, sizeof(int) * (size_t)(d->n - p - 2));
+            memmove(d->ch + p + 1, d->ch + p + 2, sizeof(d->ch[0]) * (size_t)(d->n - p - 2));
+            d->n--;
+            return 1;
+    }
+    return 0;
+}
+
+static const int KINDS[7] = { INSERT_OP, DELETE_OP, UPDATE_OP, CHAR_INSERT_OP, CHAR_DELETE_OP, SPLIT_OP, JOIN_OP };
+
+/* A random edit that is valid on d (kinds: how many of KINDS to pick from). */
+static OtOp lines_random_edit(const Lines *d, int kinds) {
+    for (;;) {
+        OtOp o = { KINDS[rand() % kinds], 0, 0, 0 };
+        if (o.type == INSERT_OP) { o.line = rand() % (d->n + 1); return o; }
+        if (d->n == 0) continue;
+        o.line = rand() % d->n;
+        int len = d->len[o.line];
+        switch (o.type) {
+            case CHAR_INSERT_OP: o.col = rand() % (len + 1); o.len = 1 + rand() % 2; return o;
+            case CHAR_DELETE_OP: if (len == 0) continue; o.col = rand() % len; return o;
+            case SPLIT_OP: o.col = rand() % (len + 1); return o;
+            case JOIN_OP: if (o.line + 1 >= d->n) continue; o.col = len; return o;
+            default: return o;
+        }
+    }
+}
+
+static int lines_equal(const Lines *a, const Lines *b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++)
+        if (a->len[i] != b->len[i] || memcmp(a->ch[i], b->ch[i], sizeof(int) * (size_t)a->len[i])) return 0;
+    return 1;
+}
+
+static int convergence(void) {
+    srand(3);
+    int fails = 0, resyncs = 0, cases = 500000;
+    for (int t = 0; t < cases; t++) {
+        Lines D = { 0 };
+        D.n = 1 + rand() % 4;
+        int id = 1;
+        for (int i = 0; i < D.n; i++) {
+            D.len[i] = rand() % 5;
+            for (int k = 0; k < D.len[i]; k++) D.ch[i][k] = id++;
+        }
+        OtOp L = lines_random_edit(&D, 7), R = lines_random_edit(&D, 7);
+
+        Lines S = D, C = D;               /* the server's copy and the client's */
+        OtOp L2 = L, R2 = R;
+        lines_apply(&S, &R, 2);
+        int sres = ot_transform_op(&L2, &R);
+        if (sres != OT_DROP && !lines_apply(&S, &L2, 1)) {
+            fails++;
+            if (fails < 5) printf("server: adjusted edit invalid, case %d (L %d R %d)\n", t, L.type, R.type);
+            continue;
+        }
+        /* Dropped exactly when a SPLIT or JOIN meets a whole-line edit of
+         * its lines (or of the same JOIN, or an INS between its lines). */
+        int expect_drop = -1;                  /* -1: not checked here */
+        const OtOp *sj = (L.type == SPLIT_OP || L.type == JOIN_OP) ? &L : (R.type == SPLIT_OP || R.type == JOIN_OP) ? &R : NULL;
+        const OtOp *other = sj == &L ? &R : &L;
+        if (sj && other->type <= UPDATE_OP) {
+            int last = sj->line + (sj->type == JOIN_OP);
+            if (other->type == INSERT_OP)
+                expect_drop = L.type == JOIN_OP && R.line == L.line + 1;
+            else
+                expect_drop = other->line >= sj->line && other->line <= last;
+        } else if (L.type == JOIN_OP && R.type == JOIN_OP) {
+            expect_drop = L.line == R.line;
+        }
+        if (expect_drop >= 0 && expect_drop != (sres == OT_DROP)) {
+            fails++;
+            if (fails < 5) printf("%s, case %d (L %d %d, R %d %d)\n", expect_drop ? "not dropped" : "dropped",
+                                  t, L.type, L.line, R.type, R.line);
+        }
+        /* An INS between two lines that get joined goes after the joined line. */
+        if (L.type == INSERT_OP && R.type == JOIN_OP && L.line == R.line + 1 && L2.line != R.line + 1) {
+            fails++;
+            if (fails < 5) printf("INS between joined lines misplaced, case %d\n", t);
+        }
+
+        lines_apply(&C, &L, 1);
+        int cres = ot_transform_remote(&R2, &L);
+        if (cres == OT_RESYNC) {
+            resyncs++;
+            int structural = L.type == SPLIT_OP || L.type == JOIN_OP || R.type == SPLIT_OP || R.type == JOIN_OP;
+            int whole = L.type <= UPDATE_OP || R.type <= UPDATE_OP;
+            if (!structural || !whole) { fails++; if (fails < 5) printf("needless resync, case %d\n", t); }
+            continue;
+        }
+        if (cres != OT_DROP && !lines_apply(&C, &R2, 2)) {
+            fails++;
+            if (fails < 5) printf("client: adjusted edit invalid, case %d (L %d R %d)\n", t, L.type, R.type);
+            continue;
+        }
+        if (!lines_equal(&S, &C)) {
+            fails++;
+            if (fails < 5) printf("copies differ, case %d (L %d %d %d, R %d %d %d)\n", t,
+                                  L.type, L.line, L.col, R.type, R.line, R.col);
+        }
+    }
+    printf("convergence: %d cases, %d resyncs, %d failures\n", cases, resyncs, fails);
+    return fails;
+}
+
+/*
+ * Line breaks keep text in place. Read a document as one stream of
+ * characters and line-breaks, each with an id. Pick an edit x of kind CINS,
+ * CDEL, SPLIT or JOIN made on D, and a chain of such edits by others applied
+ * first. After ot_transform_op through the chain:
+ *   CDEL / JOIN: removes the same character / line-break, or is dropped
+ *                exactly when that one is already gone;
+ *   CINS / SPLIT: lands after every surviving token that was before it in D
+ *                and before every one that was after it.
+ */
+typedef struct { int n, len[ML], ch[ML][MC], brk[ML]; } Stream;   /* brk[i]: break after line i */
+
+static int stream_apply(Stream *d, const OtOp *o, int first_id) {
+    int p = o->line, c = o->col;
+    switch (o->type) {
+        case CHAR_INSERT_OP:
+            memmove(d->ch[p] + c + o->len, d->ch[p] + c, sizeof(int) * (size_t)(d->len[p] - c));
+            for (int i = 0; i < o->len; i++) d->ch[p][c + i] = first_id + i;
+            d->len[p] += o->len;
+            return 1;
+        case CHAR_DELETE_OP:
+            memmove(d->ch[p] + c, d->ch[p] + c + 1, sizeof(int) * (size_t)(d->len[p] - c - 1));
+            d->len[p]--;
+            return 1;
+        case SPLIT_OP: {
+            int rn = d->len[p] - c, right[MC];
+            memcpy(right, d->ch[p] + c, sizeof(int) * (size_t)rn);
+            memmove(d->len + p + 2, d->len + p + 1, sizeof(int) * (size_t)(d->n - p - 1));
+            memmove(d->ch + p + 2, d->ch + p + 1, sizeof(d->ch[0]) * (size_t)(d->n - p - 1));
+            memmove(d->brk + p + 1, d->brk + p, sizeof(int) * (size_t)(d->n - p));
+            d->n++;
+            d->len[p] = c;
+            d->len[p + 1] = rn;
+            memcpy(d->ch[p + 1], right, sizeof(int) * (size_t)rn);
+            d->brk[p] = first_id;
+            return 1;
+        }
+        case JOIN_OP:
+            memcpy(d->ch[p] + d->len[p], d->ch[p + 1], sizeof(int) * (size_t)d->len[p + 1]);
+            d->len[p] += d->len[p + 1];
+            memmove(d->len + p + 1, d->len + p + 2, sizeof(int) * (size_t)(d->n - p - 2));
+            memmove(d->ch + p + 1, d->ch + p + 2, sizeof(d->ch[0]) * (size_t)(d->n - p - 2));
+            memmove(d->brk + p, d->brk + p + 1, sizeof(int) * (size_t)(d->n - p - 1));
+            d->n--;
+            return 1;
+    }
+    return 0;
+}
+
+/* Flatten into tokens; returns the count. */
+static int stream_tokens(const Stream *d, int *out) {
+    int k = 0;
+    for (int i = 0; i < d->n; i++) {
+        for (int j = 0; j < d->len[i]; j++) out[k++] = d->ch[i][j];
+        if (i + 1 < d->n) out[k++] = d->brk[i];
+    }
+    return k;
+}
+
+static int token_index(const int *tok, int n, int id) {
+    for (int i = 0; i < n; i++) if (tok[i] == id) return i;
+    return -1;
+}
+
+static int stream_properties(void) {
+    srand(4);
+    int fails = 0, drops = 0, cases = 200000, sid = 1;
+    for (int t = 0; t < cases; t++) {
+        Stream D;
+        D.n = 1 + rand() % 4;
+        for (int i = 0; i < D.n; i++) {
+            D.len[i] = rand() % 5;
+            for (int k = 0; k < D.len[i]; k++) D.ch[i][k] = sid++;
+            D.brk[i] = sid++;
+        }
+        Lines shape = { D.n, { 0 }, { { 0 } } };
+        for (int i = 0; i < D.n; i++) shape.len[i] = D.len[i];
+
+        OtOp x;
+        do x = lines_random_edit(&shape, 7); while (x.type <= UPDATE_OP);
+        if (x.type == CHAR_INSERT_OP) x.len = 2;
+        int target = x.type == CHAR_DELETE_OP ? D.ch[x.line][x.col] : x.type == JOIN_OP ? D.brk[x.line] : 0;
+        int dtok[ML * (MC + 1)], dn = stream_tokens(&D, dtok);
+        int before = x.col;               /* tokens of D before x's place */
+        for (int i = 0; i < x.line; i++) before += D.len[i] + 1;
+
+        Stream S = D;
+        OtOp chain[5];
+        int k = rand() % 6, res = OT_KEEP;
+        for (int i = 0; i < k; i++) {
+            Lines sh = { S.n, { 0 }, { { 0 } } };
+            for (int j = 0; j < S.n; j++) sh.len[j] = S.len[j];
+            do chain[i] = lines_random_edit(&sh, 7);
+            while (chain[i].type <= UPDATE_OP || (chain[i].type == SPLIT_OP && S.n >= ML - 1));
+            stream_apply(&S, &chain[i], sid);
+            sid += 4;
+        }
+        for (int i = 0; i < k && res != OT_DROP; i++) res = ot_transform_op(&x, &chain[i]);
+
+        int stok[ML * (MC + 1)], sn = stream_tokens(&S, stok);
+        if (x.type == CHAR_DELETE_OP || x.type == JOIN_OP) {
+            int gone = token_index(stok, sn, target) < 0;
+            if (res == OT_DROP) {
+                drops++;
+                if (!gone) { fails++; if (fails < 5) printf("stream: dropped but still there, case %d\n", t); }
+                continue;
+            }
+            if (gone) { fails++; if (fails < 5) printf("stream: not dropped though gone, case %d\n", t); continue; }
+            int ok = x.line >= 0 && x.line < S.n &&
+                     (x.type == CHAR_DELETE_OP ? x.col >= 0 && x.col < S.len[x.line] && S.ch[x.line][x.col] == target
+                                               : x.line + 1 < S.n && S.brk[x.line] == target && x.col == S.len[x.line]);
+            if (!ok) { fails++; if (fails < 5) printf("stream: removes the wrong token, case %d\n", t); }
+            continue;
+        }
+        if (res == OT_DROP || x.line < 0 || x.line >= S.n || x.col < 0 || x.col > S.len[x.line]) {
+            fails++;
+            if (fails < 5) printf("stream: insert dropped or out of range, case %d\n", t);
+            continue;
+        }
+        stream_apply(&S, &x, -100);
+        sn = stream_tokens(&S, stok);
+        int at = token_index(stok, sn, -100);
+        for (int i = 0; i < dn; i++) {
+            int w = token_index(stok, sn, dtok[i]);
+            if (w < 0) continue;
+            if ((i < before && w > at) || (i >= before && w < at)) {
+                fails++;
+                if (fails < 5) printf("stream: %s in the wrong place, case %d\n",
+                                      x.type == SPLIT_OP ? "line-break" : "text", t);
+                break;
+            }
+        }
+    }
+    printf("line-breaks: %d cases, %d drops, %d failures\n", cases, drops, fails);
+    return fails;
+}
+
 int main(void) {
-    int fails = line_properties() + char_properties();
+    int fails = line_properties() + char_properties() + convergence() + stream_properties();
     return fails != 0;
 }

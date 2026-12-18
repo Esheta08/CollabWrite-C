@@ -139,6 +139,56 @@ check("words are learned from whole lines, not from typing in progress",
       any("zqzqwhole" in l and "zqzqfragment" not in l for l in r if l.startswith("SUGGEST")), r)
 c1.close(); c2.close()
 
+# ---- splitting and joining lines (SPLIT / JOIN) ----
+e=Conn("erin"); f=Conn("fay")
+e.cmd("NEW breaks"); f.cmd("OPEN breaks")
+e.cmd("INS 0 hello world")                                    # rev 1
+r=f.cmd("@1 SPLIT 0 5")                                       # rev 2: "hello" / " world"
+check("SPLIT acknowledged with line and column", "ACK 2 SPLIT 0 5" in r, r)
+r=e.cmd("@1 CINS 0 11 !")                                     # rev 3: end of the line as of rev 1
+check("typing after the split point follows the text to the new line",
+      "ACK 3 CINS 1 6" in r and e.get()[1]==["hello", " world!"], (r, e.get()))
+check("others get APPLY ... SPLIT <line> <col>", any(l=="APPLY 2 fay SPLIT 0 5" for l in e.lines), e.lines[-6:])
+r=e.cmd("@3 JOIN 0")                                          # rev 4
+check("JOIN acknowledged with the column where the lines meet", "ACK 4 JOIN 0 5" in r, r)
+r=f.cmd("@3 CINS 1 0 X")                                      # rev 5: start of the second line, as of rev 3
+check("typing on a joined line lands after the first line's text",
+      "ACK 5 CINS 0 5" in r and f.get()[1]==["helloX world!"], (r, f.get()))
+check("others get APPLY ... JOIN <line> <col>", "APPLY 4 erin JOIN 0 5" in f.lines, f.lines[-8:])
+r=f.cmd("@3 JOIN 0")
+check("joining lines someone already joined is dropped",
+      any(l.startswith("CONFLICT dropped JOIN 0 @3: those lines were joined by erin at rev 4") for l in r), r)
+e.cmd("SPLIT 0 5")                                            # rev 6: "hello" / "X world!"
+r=f.cmd("@5 DEL 0")
+check("deleting a line someone split is dropped",
+      any(l.startswith("CONFLICT dropped DEL 0 @5: that line was split by erin at rev 6") for l in r), r)
+r=e.cmd("@6 UPD 1 replaced"); e.cmd("UNDO")                   # rev 7, undone at rev 8
+r=f.cmd("@6 JOIN 0")
+check("joining a line someone replaced is dropped",
+      any(l.startswith("CONFLICT dropped JOIN 0 @6: that line was replaced by erin at rev 7") for l in r), r)
+f.cmd("@8 SPLIT 1 1")                                         # rev 9: "hello" / "X" / " world!"
+r=e.cmd("@8 SPLIT 1 1")                                       # rev 10: same place
+check("two Enters at the same place make an empty line between",
+      "ACK 10 SPLIT 2 0" in r and e.get()[1]==["hello", "X", "", " world!"], (r, e.get()))
+check("SPLIT needs a column", "ERR usage: SPLIT <line> <col>" in e.cmd("SPLIT 0"))
+check("JOIN takes no text", "ERR usage: JOIN <line>" in e.cmd("JOIN 0 x"))
+check("JOIN of the last line refused", any(l.startswith("ERR invalid position 3") for l in e.cmd("JOIN 3")))
+check("SPLIT past the end refused", any(l.startswith("ERR invalid position 0 99") for l in e.cmd("SPLIT 0 99")))
+r=e.cmd("HISTORY 1")
+check("HISTORY shows the split", any("edit SPLIT 2 at 0 (was:  world!)" in l for l in r), r)
+with e.cv: e.pos=len(e.lines)
+e.cmd("UNDO")
+check("UNDO of a split joins the lines again",
+      any(l=="APPLY 11 erin JOIN 2 0" for l in e.lines) and e.get()[1]==["hello", "X", " world!"], (e.lines[-5:], e.get()))
+e.cmd("REDO")
+check("REDO splits them again", any(l=="APPLY 12 erin SPLIT 2 0" for l in e.lines) and e.get()[1]==["hello", "X", "", " world!"], e.get())
+e.cmd("JOIN 0"); e.cmd("UNDO"); e.cmd("REDO")                # revs 13-15
+con=sqlite3.connect(DB)
+saved=[t for (t,) in con.execute("SELECT text FROM lines l JOIN documents d ON d.id=l.doc_id WHERE d.name='breaks' ORDER BY line_no")]
+con.close()
+check("split and joined lines are saved", saved==e.get()[1]==["helloX", "", " world!"], (saved, e.get()))
+e.close(); f.close()
+
 # ---- end-to-end intent check with concurrent stale edits ----
 mon=Conn("monitor"); time.sleep(.2)
 mon.cmd("NEW ot"); r=None

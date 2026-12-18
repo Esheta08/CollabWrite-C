@@ -404,16 +404,19 @@ static void join_document(Client *c, Document *d) {
 }
 
 /* Keep everyone's cursor on the same line of text when lines are inserted or
- * deleted above it, and put the editor's own cursor on the line they changed.
+ * deleted above it, and put the editor's own cursor on the line they changed
+ * (after a SPLIT, on the new line, as Enter does).
  * Caller holds d->lock (and has applied the change, so line_count is current). */
 static void move_cursors(Document *d, Client *editor, int type, int pos) {
     int last = d->buf->line_count > 0 ? d->buf->line_count - 1 : 0;
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) {
         if (c->doc != d) continue;
-        if (c == editor) c->cursor = pos;
+        if (c == editor) c->cursor = type == SPLIT_OP ? pos + 1 : pos;
         else if (type == INSERT_OP && c->cursor >= pos) c->cursor++;
         else if (type == DELETE_OP && c->cursor > pos) c->cursor--;
+        else if (type == SPLIT_OP && c->cursor > pos) c->cursor++;
+        else if (type == JOIN_OP && c->cursor > pos) c->cursor--;
         if (c->cursor > last) c->cursor = last;
     }
     pthread_mutex_unlock(&clients_mutex);
@@ -425,13 +428,30 @@ static const char *op_name(int type) {
         case DELETE_OP:      return "DEL";
         case UPDATE_OP:      return "UPD";
         case CHAR_INSERT_OP: return "CINS";
-        default:             return "CDEL";
+        case CHAR_DELETE_OP: return "CDEL";
+        case SPLIT_OP:       return "SPLIT";
+        default:             return "JOIN";
     }
+}
+
+/* Edits whose messages carry a column after the line: CINS, CDEL, SPLIT, JOIN. */
+static int has_col(int type) {
+    return type == CHAR_INSERT_OP || type == CHAR_DELETE_OP || type == SPLIT_OP || type == JOIN_OP;
+}
+
+/* The OtOp for a change as it is stored (see storage_record_edit). */
+static OtOp stored_op(int type, int pos, const char *old_text, const char *new_text) {
+    OtOp op = { type, pos, 0, 0 };
+    if (type == SPLIT_OP) op.col = (int)strlen(new_text);
+    if (type == JOIN_OP) op.col = (int)strlen(old_text);
+    return op;
 }
 
 /* Tell the room about the change that produced revision rev, and remember it
  * so later edits based on older revisions can be adjusted. Caller holds d->lock.
  * text is the line for INS/UPD and the inserted text for CINS.
+ * SPLIT and JOIN are sent with their column: "SPLIT <line> <col>" and
+ * "JOIN <line> <col>", col being the length of line <line> before the join.
  * With ack set (an @rev edit), the author gets "ACK <rev> <op> <line> [<col>]"
  * instead of the APPLY: a client keeping its own copy has already applied its
  * edit, and this way every APPLY it receives is a change it has not applied yet. */
@@ -449,12 +469,12 @@ static void announce_op(Document *d, Client *by, long rev, const OtOp *op, const
         case CHAR_INSERT_OP:
             broadcast_docf(d, skip, "APPLY %ld %s CINS %d %d %s\n", rev, by->user, op->line, op->col, text);
             break;
-        case CHAR_DELETE_OP:
-            broadcast_docf(d, skip, "APPLY %ld %s CDEL %d %d\n", rev, by->user, op->line, op->col);
+        default:
+            broadcast_docf(d, skip, "APPLY %ld %s %s %d %d\n", rev, by->user, name, op->line, op->col);
             break;
     }
     if (ack) {
-        if (op->type == CHAR_INSERT_OP || op->type == CHAR_DELETE_OP)
+        if (has_col(op->type))
             replyf(by, "ACK %ld %s %d %d\n", rev, name, op->line, op->col);
         else
             replyf(by, "ACK %ld %s %d\n", rev, name, op->line);
@@ -468,10 +488,11 @@ static void announce_op(Document *d, Client *by, long rev, const OtOp *op, const
     move_cursors(d, by, op->type, op->line);
 }
 
-/* A whole-line change (also used by UNDO, REDO and RESTORE). */
-static void announce(Document *d, Client *by, long rev, int type, int pos, const char *new_text, int ack) {
-    OtOp op = { type, pos, 0, 0 };
-    announce_op(d, by, rev, &op, new_text, ack);
+/* A change as stored (used by UNDO, REDO and RESTORE). */
+static void announce(Document *d, Client *by, long rev, int type, int pos,
+                     const char *old_text, const char *new_text) {
+    OtOp op = stored_op(type, pos, old_text, new_text);
+    announce_op(d, by, rev, &op, new_text, 0);
 }
 
 /* ---------- command parsing ---------- */
@@ -520,12 +541,16 @@ static const char *drop_reason(int done_type) {
         case DELETE_OP:      return "that line was deleted";
         case UPDATE_OP:      return "that line was replaced";
         case CHAR_DELETE_OP: return "that character was already deleted";
+        case SPLIT_OP:       return "that line was split";
+        case JOIN_OP:        return "those lines were joined";
+        case INSERT_OP:      return "a line was inserted between them";
         default:             return "it no longer applies";
     }
 }
 
 /*
- * INS / DEL / UPD (whole lines) and CINS / CDEL (within a line).
+ * INS / DEL / UPD (whole lines), CINS / CDEL (within a line) and SPLIT / JOIN
+ * (break a line in two, or join a line to the next).
  *
  * base_rev is the revision the client's position refers to, or -1 to mean
  * "the current text". If other changes happened after base_rev, the position
@@ -538,8 +563,10 @@ static const char *drop_reason(int done_type) {
 static void edit_command(Client *c, int type, char *args, const char *usage, long base_rev) {
     OtOp op = { type, 0, 0, 0 };
     int is_char = (type == CHAR_INSERT_OP || type == CHAR_DELETE_OP);
-    if (parse_edit_pos(&args, &op.line) < 0 || (is_char && parse_edit_pos(&args, &op.col) < 0) ||
-        (type == CHAR_INSERT_OP && *args == '\0') || (type == CHAR_DELETE_OP && *args != '\0')) {
+    int takes_col = is_char || type == SPLIT_OP;     /* JOIN's column is worked out here */
+    int no_text = type == CHAR_DELETE_OP || type == SPLIT_OP || type == JOIN_OP;
+    if (parse_edit_pos(&args, &op.line) < 0 || (takes_col && parse_edit_pos(&args, &op.col) < 0) ||
+        (type == CHAR_INSERT_OP && *args == '\0') || (no_text && *args != '\0')) {
         replyf(c, "ERR usage: %s\n", usage);
         return;
     }
@@ -547,7 +574,7 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
 
     /* How the client named the position, for messages. */
     char where[32];
-    if (is_char) snprintf(where, sizeof(where), "%d %d", op.line, op.col);
+    if (takes_col) snprintf(where, sizeof(where), "%d %d", op.line, op.col);
     else snprintf(where, sizeof(where), "%d", op.line);
     const char *what = op_name(type);
 
@@ -590,11 +617,11 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
 
     /* Check the (adjusted) position against the current text. */
     int pos = op.line;
-    int valid = pos < d->buf->line_count + (type == INSERT_OP ? 1 : 0);
+    int valid = pos < d->buf->line_count + (type == INSERT_OP ? 1 : 0) - (type == JOIN_OP ? 1 : 0);
     const char *old_text = (valid && type != INSERT_OP) ? getLine(d->buf, pos) : NULL;
-    if (valid && is_char) {
+    if (valid && takes_col) {
         int len = (int)strlen(old_text);
-        valid = type == CHAR_INSERT_OP ? op.col <= len : op.col < len;
+        valid = type == CHAR_DELETE_OP ? op.col < len : op.col <= len;
     }
     if (!valid) {
         if (base_rev >= 0)
@@ -605,11 +632,13 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
         return;
     }
 
-    /* The line's new text. */
+    /* The line's new text (for SPLIT, the part it keeps; for JOIN, both lines). */
     char *spliced = NULL;
     const char *new_text = (type == DELETE_OP) ? NULL : args;
-    if (is_char) {
-        size_t len = strlen(old_text), add = (type == CHAR_INSERT_OP) ? (size_t)op.len : 0;
+    if (is_char || type == SPLIT_OP || type == JOIN_OP) {
+        size_t len = strlen(old_text), add = 0;
+        if (type == CHAR_INSERT_OP) add = (size_t)op.len;
+        if (type == JOIN_OP) add = strlen(getLine(d->buf, pos + 1));
         spliced = malloc(len + add + 1);
         if (!spliced) {
             if (base_rev >= 0) replyf(c, "CONFLICT dropped %s %s @%ld: out of memory\n", what, where, base_rev);
@@ -617,11 +646,19 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
             pthread_mutex_unlock(&d->lock);
             return;
         }
-        memcpy(spliced, old_text, (size_t)op.col);
-        if (type == CHAR_INSERT_OP) {
+        if (type == SPLIT_OP) {
+            memcpy(spliced, old_text, (size_t)op.col);
+            spliced[op.col] = '\0';
+        } else if (type == JOIN_OP) {
+            op.col = (int)len;
+            memcpy(spliced, old_text, len);
+            memcpy(spliced + len, getLine(d->buf, pos + 1), add + 1);
+        } else if (type == CHAR_INSERT_OP) {
+            memcpy(spliced, old_text, (size_t)op.col);
             memcpy(spliced + op.col, args, add);
             memcpy(spliced + op.col + add, old_text + op.col, len - (size_t)op.col + 1);
         } else {
+            memcpy(spliced, old_text, (size_t)op.col);
             memcpy(spliced + op.col, old_text + op.col + 1, len - (size_t)op.col);
         }
         new_text = spliced;
@@ -643,6 +680,8 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
         case INSERT_OP: insertLine(d->buf, pos, new_text); break;
         case DELETE_OP: deleteLine(d->buf, pos); break;
         case UPDATE_OP: updateLine(d->buf, pos, new_text); break;
+        case SPLIT_OP:  splitLine(d->buf, pos, op.col); break;
+        case JOIN_OP:   joinLines(d->buf, pos); break;
     }
     announce_op(d, c, rev, &op, type == CHAR_INSERT_OP ? args : new_text, base_rev >= 0);
     pthread_mutex_unlock(&d->lock);
@@ -651,8 +690,9 @@ static void edit_command(Client *c, int type, char *args, const char *usage, lon
         replyf(c, "CONFLICT overwrote line %d @%ld: it was also changed by %s at rev %ld\n",
                pos, base_rev, overwrote, overwrote_rev);
     /* Learn words only from whole lines: a CINS is usually part of a word
-     * still being typed, and would put fragments into the dictionary. */
-    if (!is_char && new_text) learn_words(new_text);
+     * still being typed, and would put fragments into the dictionary.
+     * SPLIT and JOIN only move text that is already there. */
+    if (type == INSERT_OP || type == UPDATE_OP) learn_words(new_text);
     free(spliced);
 }
 
@@ -675,6 +715,9 @@ static void undo_redo_command(Client *c, int is_undo) {
             case INSERT_OP: type = DELETE_OP; old_text = op->newText; new_text = NULL; break;
             case DELETE_OP: type = INSERT_OP; old_text = NULL; new_text = op->oldText; break;
             case UPDATE_OP: old_text = op->newText; new_text = op->oldText; break;
+            /* A split is undone by joining the lines again, and the other way round. */
+            case SPLIT_OP:  type = JOIN_OP;  old_text = op->newText; new_text = op->oldText; break;
+            case JOIN_OP:   type = SPLIT_OP; old_text = op->newText; new_text = op->oldText; break;
         }
     }
 
@@ -689,7 +732,7 @@ static void undo_redo_command(Client *c, int is_undo) {
     /* op only moves between the undo and redo stacks, so its text stays valid. */
     if (is_undo) undo(d->buf);
     else redo(d->buf);
-    announce(d, c, rev, type, op->position, new_text, 0);
+    announce(d, c, rev, type, op->position, old_text, new_text);
     pthread_mutex_unlock(&d->lock);
 }
 
@@ -917,7 +960,7 @@ static void restore_command(Client *c, char *args) {
         for (int i = 0; i < n_edits; i++) {
             if (edits[i].type == DELETE_OP) deleteLine(d->buf, edits[i].pos);
             else insertLine(d->buf, edits[i].pos, edits[i].new_text);
-            announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].new_text, 0);
+            announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].old_text, edits[i].new_text);
         }
         if (n_edits > 0) clearHistory(d->buf);
         d->rev = new_rev;
@@ -956,15 +999,15 @@ static void handle_command(Client *c, char *line) {
     Document *d = c->doc;   /* only this client's own thread changes c->doc */
     char *args;
 
-    /* "@<rev> INS|DEL|UPD|CINS|CDEL ...": an edit whose position refers to revision <rev>. */
+    /* "@<rev> INS|DEL|UPD|CINS|CDEL|SPLIT|JOIN ...": an edit whose position refers to revision <rev>. */
     long base_rev = -1;
     if (line[0] == '@') {
         char *p = line + 1;
         int r;
         if (!isdigit((unsigned char)*p) || parse_pos(&p, &r) < 0 || p[-1] != ' ' ||
             !(match_cmd(p, "INS") || match_cmd(p, "DEL") || match_cmd(p, "UPD") ||
-              match_cmd(p, "CINS") || match_cmd(p, "CDEL"))) {
-            replyf(c, "ERR usage: @<rev> INS|DEL|UPD|CINS|CDEL ...\n");
+              match_cmd(p, "CINS") || match_cmd(p, "CDEL") || match_cmd(p, "SPLIT") || match_cmd(p, "JOIN"))) {
+            replyf(c, "ERR usage: @<rev> INS|DEL|UPD|CINS|CDEL|SPLIT|JOIN ...\n");
             return;
         }
         base_rev = r;
@@ -978,6 +1021,10 @@ static void handle_command(Client *c, char *line) {
         edit_command(c, CHAR_INSERT_OP, args, "CINS <line> <col> <text>", base_rev);
     else if ((args = match_cmd(line, "CDEL")))
         edit_command(c, CHAR_DELETE_OP, args, "CDEL <line> <col>", base_rev);
+    else if ((args = match_cmd(line, "SPLIT")))
+        edit_command(c, SPLIT_OP, args, "SPLIT <line> <col>", base_rev);
+    else if ((args = match_cmd(line, "JOIN")))
+        edit_command(c, JOIN_OP, args, "JOIN <line>", base_rev);
     else if (strcmp(line, "UNDO") == 0)       undo_redo_command(c, 1);
     else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);

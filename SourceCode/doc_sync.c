@@ -50,11 +50,17 @@ static int is_char_op(int type) {
     return type == CHAR_INSERT_OP || type == CHAR_DELETE_OP;
 }
 
+/* Edits whose message carries a column: CINS, CDEL, SPLIT and JOIN. */
+static int has_col(int type) {
+    return is_char_op(type) || type == SPLIT_OP || type == JOIN_OP;
+}
+
 static int valid_op(const DocSync *s, int type, int pos, int col) {
-    if (pos < 0 || pos >= s->n + (type == INSERT_OP ? 1 : 0)) return 0;
-    if (!is_char_op(type)) return 1;
+    if (pos < 0 || pos >= s->n + (type == INSERT_OP ? 1 : 0) - (type == JOIN_OP ? 1 : 0)) return 0;
+    if (!has_col(type)) return 1;
     int len = (int)strlen(s->lines[pos]);
-    return col >= 0 && (type == CHAR_INSERT_OP ? col <= len : col < len);
+    if (type == JOIN_OP) return col == len;      /* where the two lines meet */
+    return col >= 0 && (type == CHAR_DELETE_OP ? col < len : col <= len);
 }
 
 /* text with ins inserted at column col, or with the character at col removed (ins NULL). */
@@ -82,6 +88,17 @@ static void apply(DocSync *s, int type, int pos, int col, const char *text) {
             char *line = splice(s->lines[pos], col, type == CHAR_INSERT_OP ? text : NULL);
             free(s->lines[pos]);
             s->lines[pos] = line;
+            break;
+        }
+        case SPLIT_OP:
+            lines_insert(s, pos + 1, s->lines[pos] + col);
+            s->lines[pos][col] = '\0';
+            break;
+        case JOIN_OP: {
+            char *line = splice(s->lines[pos], col, s->lines[pos + 1]);
+            free(s->lines[pos]);
+            s->lines[pos] = line;
+            lines_delete(s, pos + 1);
             break;
         }
     }
@@ -193,7 +210,9 @@ static int combine_with_last(DocSync *s, int type, int pos, int col, const char 
 }
 
 static int local_edit(DocSync *s, int type, int pos, int col, const char *text) {
-    if (!s->loaded || s->load_next_doc || !valid_op(s, type, pos, col)) return -1;
+    if (!s->loaded || s->load_next_doc) return -1;
+    if (type == JOIN_OP && pos >= 0 && pos < s->n) col = (int)strlen(s->lines[pos]);
+    if (!valid_op(s, type, pos, col)) return -1;
     if (type == CHAR_INSERT_OP && (!text || !*text)) return -1;
     apply(s, type, pos, col, text);
     if (combine_with_last(s, type, pos, col, text)) return 0;
@@ -206,12 +225,12 @@ static int local_edit(DocSync *s, int type, int pos, int col, const char *text) 
     op->type = type;
     op->pos = pos;
     op->col = col;
-    op->text = (type == DELETE_OP || type == CHAR_DELETE_OP) ? NULL : xstrdup(text);
+    op->text = (type == INSERT_OP || type == UPDATE_OP || type == CHAR_INSERT_OP) ? xstrdup(text) : NULL;
     return 0;
 }
 
 int sync_local(DocSync *s, int type, int pos, const char *text) {
-    if (is_char_op(type)) return -1;
+    if (type != INSERT_OP && type != DELETE_OP && type != UPDATE_OP) return -1;
     return local_edit(s, type, pos, 0, text);
 }
 
@@ -221,6 +240,14 @@ int sync_insert_text(DocSync *s, int line, int col, const char *text) {
 
 int sync_delete_char(DocSync *s, int line, int col) {
     return local_edit(s, CHAR_DELETE_OP, line, col, NULL);
+}
+
+int sync_split_line(DocSync *s, int line, int col) {
+    return local_edit(s, SPLIT_OP, line, col, NULL);
+}
+
+int sync_join_lines(DocSync *s, int line) {
+    return local_edit(s, JOIN_OP, line, 0, NULL);
 }
 
 char *sync_take_outgoing(DocSync *s) {
@@ -239,7 +266,9 @@ char *sync_take_outgoing(DocSync *s) {
         case DELETE_OP: snprintf(msg, size, "@%ld DEL %d\n", s->rev, op->pos); break;
         case UPDATE_OP: snprintf(msg, size, "@%ld UPD %d %s\n", s->rev, op->pos, text); break;
         case CHAR_INSERT_OP: snprintf(msg, size, "@%ld CINS %d %d %s\n", s->rev, op->pos, op->col, text); break;
-        default: snprintf(msg, size, "@%ld CDEL %d %d\n", s->rev, op->pos, op->col); break;
+        case CHAR_DELETE_OP: snprintf(msg, size, "@%ld CDEL %d %d\n", s->rev, op->pos, op->col); break;
+        case SPLIT_OP: snprintf(msg, size, "@%ld SPLIT %d %d\n", s->rev, op->pos, op->col); break;
+        default: snprintf(msg, size, "@%ld JOIN %d\n", s->rev, op->pos); break;
     }
     return msg;
 }
@@ -252,7 +281,7 @@ char *sync_take_outgoing(DocSync *s) {
  * (ot_transform_remote), and adjust each of them as the server will when it
  * applies them after R (ot_transform_op): the same rules, so every copy ends
  * up with the same text. Returns 0, or -1 if the change doesn't fit the local
- * copy (out of step).
+ * copy (out of step), or can't be made to fit with one edit (OT_RESYNC).
  */
 static int remote_change(DocSync *s, long rev, int type, int pos, int col, const char *text, SyncEvent *ev) {
     if (rev != s->rev + 1) return -1;
@@ -265,7 +294,9 @@ static int remote_change(DocSync *s, long rev, int type, int pos, int col, const
         if (L->type == SYNC_NOOP) continue;
         OtOp local = as_ot(L->type, L->pos, L->col, L->text);
         OtOp before = r;
-        if (ot_transform_remote(&r, &local) == OT_DROP) cancelled = 1;
+        int res = ot_transform_remote(&r, &local);
+        if (res == OT_RESYNC) return -1;
+        if (res == OT_DROP) cancelled = 1;
         if (ot_transform_op(&local, &before) == OT_DROP) {
             L->type = SYNC_NOOP;       /* the server will drop it too */
             free_op(L);
@@ -304,6 +335,8 @@ static int op_from_name(const char *name) {
     if (strcmp(name, "UPD") == 0) return UPDATE_OP;
     if (strcmp(name, "CINS") == 0) return CHAR_INSERT_OP;
     if (strcmp(name, "CDEL") == 0) return CHAR_DELETE_OP;
+    if (strcmp(name, "SPLIT") == 0) return SPLIT_OP;
+    if (strcmp(name, "JOIN") == 0) return JOIN_OP;
     return SYNC_NOOP;
 }
 
@@ -369,7 +402,7 @@ SyncEvent sync_handle_line(DocSync *s, char *line) {
         *sp = '\0';
         int type = op_from_name(opname);
         int pos = (int)strtol(sp + 1, &end, 10), col = 0;
-        if (is_char_op(type)) {
+        if (has_col(type)) {
             if (*end != ' ') return resync(s);
             p = end + 1;
             col = (int)strtol(p, &end, 10);

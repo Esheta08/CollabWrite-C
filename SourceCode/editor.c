@@ -144,7 +144,8 @@ static void remove_user(const char *name) {
 /* Keep a line number on the same text when a line is inserted/deleted. */
 static int shift_line(int line, int type, int pos) {
     if (type == INSERT_OP && pos <= line) return line + 1;
-    if (type == DELETE_OP && pos < line) return line - 1;
+    if ((type == DELETE_OP || type == JOIN_OP) && pos < line) return line - 1;
+    if (type == SPLIT_OP && pos < line) return line + 1;
     return line;
 }
 
@@ -153,10 +154,6 @@ static int shift_line(int line, int type, int pos) {
 /* Make sure there is a line to type into. */
 static void ensure_line(void) {
     if (doc.n == 0) sync_local(&doc, INSERT_OP, 0, "");
-}
-
-static void set_line(int i, const char *text) {
-    sync_local(&doc, UPDATE_OP, i, text);
 }
 
 static void request_suggestions(void) {
@@ -213,12 +210,8 @@ static void accept_suggestion(void) {
 static void key_enter(void) {
     if (!doc.loaded || doc.load_next_doc) return;
     ensure_line();
-    const char *l = line_at(cy);
-    char leftpart[MAX_LINE + 1], rightpart[MAX_LINE + 1];
-    snprintf(leftpart, sizeof(leftpart), "%.*s", cx, l);
-    snprintf(rightpart, sizeof(rightpart), "%s", l + cx);
-    set_line(cy, leftpart);
-    sync_local(&doc, INSERT_OP, cy + 1, rightpart);
+    /* A split: others typing on this line keep their text, on its side of the break. */
+    if (sync_split_line(&doc, cy, cx) < 0) return;
     cy++;
     cx = 0;
     suggestions[0] = '\0';
@@ -231,14 +224,9 @@ static void key_backspace(void) {
         if (sync_delete_char(&doc, cy, cx - 1) == 0) cx--;
         request_suggestions();
     } else if (cy > 0) {
-        /* Joining two lines is still a whole-line change. */
-        const char *prev = line_at(cy - 1);
-        size_t plen = strlen(prev);
+        size_t plen = strlen(line_at(cy - 1));
         if (plen + strlen(l) > MAX_LINE) return;
-        char buf[MAX_LINE + 1];
-        snprintf(buf, sizeof(buf), "%s%s", prev, l);
-        set_line(cy - 1, buf);
-        sync_local(&doc, DELETE_OP, cy, NULL);
+        if (sync_join_lines(&doc, cy - 1) < 0) return;
         cy--;
         cx = (int)plen;
     }
@@ -248,14 +236,11 @@ static void key_delete(void) {
     if (!doc.loaded || doc.load_next_doc || doc.n == 0) return;
     const char *l = line_at(cy);
     int len = (int)strlen(l);
-    char buf[MAX_LINE + 1];
     if (cx < len) {
         sync_delete_char(&doc, cy, cx);
     } else if (cy + 1 < doc.n) {
         if (strlen(l) + strlen(line_at(cy + 1)) > MAX_LINE) return;
-        snprintf(buf, sizeof(buf), "%s%s", l, line_at(cy + 1));
-        set_line(cy, buf);
-        sync_local(&doc, DELETE_OP, cy + 1, NULL);
+        sync_join_lines(&doc, cy);
     }
 }
 
@@ -335,9 +320,17 @@ static void handle_server_line(char *raw) {
                  * goes before it, as the server orders it before ours.) */
                 if (ev.pos == cy && ev.type == CHAR_INSERT_OP && ev.col <= cx) cx += ev.len;
                 if (ev.pos == cy && ev.type == CHAR_DELETE_OP && ev.col < cx) cx--;
-                cy = shift_line(cy, ev.type, ev.pos);
+                /* A line broken before our cursor takes us to the new line; a
+                 * line joined onto the one above takes us along. */
+                if (ev.pos == cy && ev.type == SPLIT_OP && ev.col <= cx) {
+                    cy++;
+                    cx -= ev.col;
+                } else {
+                    if (ev.type == JOIN_OP && cy == ev.pos + 1) cx += ev.col;
+                    cy = shift_line(cy, ev.type, ev.pos);
+                }
                 for (int i = 0; i < nusers; i++) users[i].line = shift_line(users[i].line, ev.type, ev.pos);
-                if (ev.user) set_user(ev.user, ev.pos);
+                if (ev.user) set_user(ev.user, ev.type == SPLIT_OP ? ev.pos + 1 : ev.pos);
                 clamp_cursor();
             }
             return;

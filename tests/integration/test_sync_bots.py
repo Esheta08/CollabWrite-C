@@ -1,9 +1,12 @@
 """doc_sync bots over real connections.
 
-1. Six bots make fast random edits (lines and characters) while another user
-   undoes, restores and edits: every copy must equal the server and the database.
+1. Six bots make fast random edits (lines, characters, splits and joins)
+   while another user undoes, restores and edits: every copy must equal the
+   server and the database.
 2. Four bots type into the same line at the same time: every character each
    of them typed must be there (no lost keystrokes), and all copies agree.
+3. Four bots type, press Enter and join lines all over one document at the
+   same time: no keystroke lost, no reload needed, all copies agree.
 """
 from common import *
 import socket, subprocess, time, sys, signal, sqlite3, os, threading, random, shutil
@@ -37,7 +40,7 @@ def chaos():
     s.sendall(b"LOGIN chaos\nOPEN fuzz\n"); rnd=random.Random(9); k=0
     while not stop:
         c=rnd.choice(["UNDO","REDO","SNAP","RESTORE v1","RESTORE v%d"%rnd.randint(1,5),"INS 0 chaos%d"%k,"DEL 0","UPD 0 chaos%d"%k,
-                        "CINS 0 0 Q","CDEL 0 0"])
+                        "CINS 0 0 Q","CDEL 0 0","SPLIT 0 1","JOIN 0"])
         s.sendall((c+"\n").encode()); k+=1; time.sleep(.03)
         try:
             while s.recv(1<<16): pass
@@ -56,10 +59,16 @@ hdr=body.split("\n",1)[0]; n=int(hdr.split()[1]); rev=int(hdr.split()[3]); text=
 stats=[o.split("\n",1)[0] for o in outs]
 same=all(o.split("\n",1)[1].split("\n")[:-1]==text and f"REV {rev} LINES {n} " in o.split("\n",1)[0] for o in outs)
 check(f"{N} bots x {OPS} fast edits + undo/redo/restore chaos: every copy == server (rev {rev}, {n} lines)", same, stats)
-check("no bot had to resync", all(" RESYNCS 0 " in s for s in stats), stats)
+# A split or join meeting a whole-line edit of the same lines makes a bot
+# reload (and that is allowed here); the copies above must still agree.
 con=sqlite3.connect(DB); rows=[t for (t,) in con.execute("SELECT text FROM lines l JOIN documents d ON d.id=l.doc_id WHERE d.name='fuzz' ORDER BY line_no")]; con.close()
 check("database == server", rows==text)
-check("leading spaces preserved end to end", any("  indented" in t for t in text), text[:5])
+# Splits and typing may break the text up later, so look at the lines as the bots inserted them.
+con=sqlite3.connect(DB)
+spaced=con.execute("SELECT COUNT(*) FROM operations o JOIN documents d ON d.id=o.doc_id"
+                   " WHERE d.name='fuzz' AND o.type='INS' AND o.new_text LIKE '%-%   indented'").fetchone()[0]
+con.close()
+check("leading spaces of inserted text preserved end to end", spaced > 0, spaced)
 
 # 2. Typing into one line at the same time.
 raw(["NEW line","INS 0 |"])
@@ -79,6 +88,32 @@ check(f"{len(TYPISTS)} people typing {KEYS} keys each into one line: no keystrok
 check("every typist's copy of the line == server", all(o.split("\n")[1]==final for o in outs), [o.split("\n")[:2] for o in outs])
 check("no typist had a change dropped or had to resync",
       all(" RESYNCS 0 DROPPED 0" in o.split("\n")[0] for o in outs), [o.split("\n")[0] for o in outs])
+
+# 3. Typing, Enter and Backspace-joins all over one document at the same time.
+raw(["NEW lines","INS 0 |"])
+bots=[subprocess.Popen([HELPERS+"/sync_bot",f"w{ch}","lines",str(KEYS),str(ord(ch)+7),"write",ch],
+                       stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) for ch in TYPISTS]
+for b in bots:
+    line=b.stdout.readline()
+    if line.strip()!="DONE": check("writer finished", False, (line, b.stderr.read()[:500]))
+time.sleep(1)
+outs=[b.communicate(input="", timeout=30)[0] for b in bots]
+r=raw(["OPEN lines","GET"]); body=r[r.rindex("DOC "):].split("\n")
+n=int(body[0].split()[1]); text=body[1:1+n]
+stats=[o.split("\n",1)[0].split() for o in outs]          # REV r LINES n RESYNCS x DROPPED y SPLITS s JOINS j
+num=lambda st,k: int(st[st.index(k)+1])
+typed={ch: "".join(text).count(ch) for ch in TYPISTS}
+splits=sum(num(st,"SPLITS") for st in stats); joins=sum(num(st,"JOINS") for st in stats)
+dropped=sum(num(st,"DROPPED") for st in stats)
+check(f"{len(TYPISTS)} people typing, pressing Enter and joining lines: no keystroke lost",
+      all(v<=KEYS and v>0 for v in typed.values()) and
+      sum(typed.values())+splits+joins==KEYS*len(TYPISTS), (typed, splits, joins))
+# Two people joining the same two lines make one join (the second is cancelled
+# or dropped), so some joins may not count.
+check(f"every split made a line, every join removed at most one ({n} lines, {splits} splits, {joins} joins)",
+      1+splits-joins <= n <= 1+splits, (n, splits, joins, dropped))
+check("every writer's copy == server", all(o.split("\n")[1:1+n]==text for o in outs), [o.split("\n")[:3] for o in outs])
+check("no writer had to resync", all(num(st,"RESYNCS")==0 for st in stats), stats)
 check("indentation kept by server", "  x" in raw(["NEW sp","INS 0   x","GET"]).split("DOC 1 rev 1\n")[1])
 srv.send_signal(signal.SIGINT); out,_=srv.communicate(timeout=10)
 check("no sanitizer reports", "Sanitizer" not in out, out[out.find("WARNING"):][:1500])

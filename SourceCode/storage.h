@@ -32,11 +32,13 @@ int storage_load_doc(int doc_id, TextBuffer *tb, long *rev);
 /*
  * Persist one line edit and log it. Returns the document's new revision,
  * or -1 on error (in which case nothing was changed).
- *   type     : INSERT_OP, DELETE_OP or UPDATE_OP (see editoperation.h)
+ *   type     : INSERT_OP, DELETE_OP, UPDATE_OP, SPLIT_OP or JOIN_OP (see editoperation.h)
  *   user     : who made the edit; also stored as the line's author
  *   source   : "edit", "undo", "redo" (or "restore", via storage_restore)
  *   old_text : the line's text before the edit (NULL for an insert)
  *   new_text : the line's text after the edit  (NULL for a delete)
+ *              SPLIT: old_text is the whole line, new_text the part it keeps;
+ *              JOIN:  old_text is line pos, new_text it with line pos + 1 appended
  */
 long storage_record_edit(int doc_id, const char *user, const char *source,
                          int type, int pos, const char *old_text, const char *new_text);

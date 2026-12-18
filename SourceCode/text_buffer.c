@@ -125,6 +125,46 @@ void updateLine(TextBuffer *buffer, int position, const char *newText) {
     record(buffer, UPDATE_OP, position, old, xstrdup(newText));
 }
 
+/* Line `position` keeps its first `col` characters; the rest become a new line after it. */
+static void raw_split(TextBuffer *buffer, int position, int col) {
+    LineNode *curr = node_at(buffer, position);
+    raw_insert(buffer, position + 1, curr->line + col);
+    curr->line[col] = '\0';
+}
+
+/* Append line position + 1 to line `position` and remove it. */
+static void raw_join(TextBuffer *buffer, int position) {
+    char *next = raw_delete(buffer, position + 1);
+    LineNode *curr = node_at(buffer, position);
+    size_t a = strlen(curr->line), b = strlen(next);
+    char *joined = (char *)malloc(a + b + 1);
+    if (!joined) {
+        fprintf(stderr, "Memory allocation failed\n");
+        exit(1);
+    }
+    memcpy(joined, curr->line, a);
+    memcpy(joined + a, next, b + 1);
+    free(curr->line);
+    free(next);
+    curr->line = joined;
+}
+
+void splitLine(TextBuffer *buffer, int position, int col) {
+    if (position < 0 || position >= buffer->line_count) return;
+    const char *line = node_at(buffer, position)->line;
+    if (col < 0 || (size_t)col > strlen(line)) return;
+    char *old = xstrdup(line);
+    raw_split(buffer, position, col);
+    record(buffer, SPLIT_OP, position, old, xstrdup(getLine(buffer, position)));
+}
+
+void joinLines(TextBuffer *buffer, int position) {
+    if (position < 0 || position + 1 >= buffer->line_count) return;
+    char *old = xstrdup(node_at(buffer, position)->line);
+    raw_join(buffer, position);
+    record(buffer, JOIN_OP, position, old, xstrdup(getLine(buffer, position)));
+}
+
 void printBuffer(TextBuffer *buffer) {
     LineNode *curr = buffer->head;
     int lineNum = 0;
@@ -159,6 +199,8 @@ const EditOperation* undo(TextBuffer *buffer) {
         case INSERT_OP: free(raw_delete(buffer, op->position)); break;
         case DELETE_OP: raw_insert(buffer, op->position, op->oldText); break;
         case UPDATE_OP: free(raw_update(buffer, op->position, op->oldText)); break;
+        case SPLIT_OP:  raw_join(buffer, op->position); break;
+        case JOIN_OP:   raw_split(buffer, op->position, (int)strlen(op->oldText)); break;
     }
     pushOperation(buffer->redoStack, op);
     return op;
@@ -172,6 +214,8 @@ const EditOperation* redo(TextBuffer *buffer) {
         case INSERT_OP: raw_insert(buffer, op->position, op->newText); break;
         case DELETE_OP: free(raw_delete(buffer, op->position)); break;
         case UPDATE_OP: free(raw_update(buffer, op->position, op->newText)); break;
+        case SPLIT_OP:  raw_split(buffer, op->position, (int)strlen(op->newText)); break;
+        case JOIN_OP:   raw_join(buffer, op->position); break;
     }
     pushOperation(buffer->undoStack, op);
     return op;

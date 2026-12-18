@@ -34,14 +34,15 @@ make test-asan   # the same on an AddressSanitizer build
 python3 tests/run_tests.py editor revisions   # only tests whose name contains a word
 ```
 
-`tests/unit` holds C tests of the line diff, the OT rules (200,000 random cases each for line
-and character edits, checked against line and character identities) and the editor's sync
-module (random interleavings of four editors and a simulated server, which must all end with the
-same text). `tests/integration` holds Python scripts that start a real server on port 12345 with
+`tests/unit` holds C tests of the line diff, the OT rules (random cases for line, character
+and split/join edits, checked against line and character identities, plus a check that the
+server's and the clients' rules give the same text for every pair of edits) and the editor's
+sync module (random interleavings of four editors and a simulated server, which must all end
+with the same text). `tests/integration` holds Python scripts that start a real server on port 12345 with
 a database in a temporary folder: documents and storage, users and presence, versions, revisions
 and conflicts, a client that stops reading, sync bots editing at once (including four typing into
-one line, where no keystroke may be lost), and the full-screen editor driven through a
-pseudo-terminal. Each test also fails if the server's log has a sanitizer report.
+one line, and four typing, pressing Enter and joining lines in one document, where no keystroke
+may be lost), and the full-screen editor driven through a pseudo-terminal. Each test also fails if the server's log has a sanitizer report.
 
 The tests need Python 3 and a free port 12345, so stop any server you are running first.
 GitHub Actions (`.github/workflows/tests.yml`) runs all three variants on Linux and
@@ -83,7 +84,8 @@ marks the line each of them is on.
 | Ctrl+Q | quit |
 
 Text is ASCII. Typing and deleting characters are sent as character edits (`CINS`/`CDEL`),
-so two people typing on the same line both keep what they typed. The editor keeps its own copy
+Enter as `SPLIT` and Backspace at the start of a line (or Delete at its end) as `JOIN`, so two
+people typing on the same lines both keep what they typed. The editor keeps its own copy
 of the document, so typing never waits for the network: `SourceCode/doc_sync.c` applies your
 edits at once, combines keystrokes that are still waiting to be sent, sends them one at a time
 as `@<rev>` edits, and adjusts incoming changes against the ones still on their way, using the
@@ -165,6 +167,25 @@ The server moves her `!` to column 12, and the line is `hello, world!`.
 Character edits are saved, and kept in the undo history, as an update of the whole line, so
 `HISTORY` shows them as `UPD` and `UNDO` restores the line as it was before.
 
+Splitting and joining lines have their own edits too: `SPLIT <line> <col>` breaks a line at a
+column (what Enter does) and `JOIN <line>` appends the next line to it (Backspace at the start
+of a line). They are adjusted like inserting and deleting a line-break character, so text typed
+at the same moment stays on its side of the break:
+
+- text typed after the split column moves to the new line; typing on a line that gets joined
+  onto the one above moves to that line, after its text;
+- two Enters at the same place make an empty line between; joining lines someone else already
+  joined is dropped;
+- a `DEL` or `UPD` of a line that was split or joined, and a `SPLIT` or `JOIN` of a line that
+  was deleted or replaced, are dropped (an editor that already made such an edit reloads the
+  document, losing what it had not sent yet). So is a `JOIN` of two lines that someone inserted
+  a line between.
+
+Example: both see `hello world` at revision 1. Bob presses Enter after `hello` (`@1 SPLIT 0 5`).
+Alice, not having seen it, adds `!` at the end of the line (`@1 CINS 0 11 !`). The server moves her
+`!` to line 1, column 6: the lines are `hello` and ` world!`. `UNDO` of a split joins the lines
+again, and `UNDO` of a join splits them.
+
 Example: Alice and Bob both have revision 7 with three lines. Bob deletes line 0 (revision 8).
 Alice, not having seen that yet, sends `@7 UPD 2 hello`. The server turns it into `UPD 1 hello`,
 which is still the line Alice meant.
@@ -172,7 +193,8 @@ which is still the line Alice meant.
 The server remembers the last 1024 changes of each document (and only changes since it started);
 an older revision gets `CONFLICT dropped ... too old; send GET to resync`.
 
-The sender of an applied `@rev` edit gets `ACK <rev> <op> <pos> [<col>]` (with the final position)
+The sender of an applied `@rev` edit gets `ACK <rev> <op> <pos> [<col>]` (with the final position;
+for `JOIN`, the column is where the two lines now meet)
 instead of its own `APPLY`; everyone else gets the `APPLY`. So a client keeping its own copy
 receives an `APPLY` only for changes it has not made itself, including the results of its own
 `UNDO`, `REDO` and `RESTORE`, which are sent to everyone as `APPLY`. To keep this correct, a
@@ -195,8 +217,10 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `UPD <pos> <text>` | `APPLY <rev> <user> UPD <pos> <text>` to clients in the same document |
 | `CINS <pos> <col> <text>` | `APPLY <rev> <user> CINS <pos> <col> <text>` to clients in the same document |
 | `CDEL <pos> <col>` | `APPLY <rev> <user> CDEL <pos> <col>` to clients in the same document |
-| `@<rev> INS/DEL/UPD/CINS/CDEL ...` | as above, with the position adjusted for changes since `<rev>`, except that the sender gets `ACK <rev> <op> <pos>` instead of the `APPLY`; or `CONFLICT dropped ...` to the sender only; may also send `CONFLICT overwrote ...` to the sender |
-| `UNDO` / `REDO` | the resulting change as `APPLY <rev> <user> INS/DEL/UPD ...` to clients in the same document |
+| `SPLIT <pos> <col>` | `APPLY <rev> <user> SPLIT <pos> <col>` to clients in the same document |
+| `JOIN <pos>` | `APPLY <rev> <user> JOIN <pos> <col>` (col: the length of line pos before the join) to clients in the same document |
+| `@<rev> INS/DEL/UPD/CINS/CDEL/SPLIT/JOIN ...` | as above, with the position adjusted for changes since `<rev>`, except that the sender gets `ACK <rev> <op> <pos>` instead of the `APPLY`; or `CONFLICT dropped ...` to the sender only; may also send `CONFLICT overwrote ...` to the sender |
+| `UNDO` / `REDO` | the resulting change as `APPLY <rev> <user> INS/DEL/UPD/SPLIT/JOIN ...` to clients in the same document |
 | `SNAP [label]` | `SNAPSHOT <user> v<id> [label]` to clients in the same document |
 | `VERSIONS` | `VERSIONS <count>` then the version tree, one version per line |
 | `DIFF <a> [b]` | `DIFF v<a> <v<b> or current> +<added> -<removed>` then `- <line> <text>` / `+ <line> <text>` |
@@ -227,9 +251,9 @@ Text that is not a command is not sent; the client shows completions for its las
 
 ## Current limitations
 
-- Splitting a line (Enter) and joining two lines (Backspace at the start of a line) are still
-  whole-line changes: typing by someone else on those lines at that moment is dropped or
-  overwritten. Typing within a line is merged.
+- A whole-line edit (`DEL`, `UPD`, or `UNDO`/`REDO`/`RESTORE`) of a line that someone is splitting
+  or joining at that moment makes that person's editor reload the document, losing the
+  keystrokes it had not sent yet. Typing, Enter and Backspace among themselves always merge.
 - Two `UPD`s of the same line are resolved by keeping the later one.
 - The server learns new words for autocomplete only from whole-line edits (`INS`, `UPD`), so
   half-typed words don't end up in the dictionary.

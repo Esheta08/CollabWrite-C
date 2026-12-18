@@ -91,6 +91,29 @@ keys("d"); time.sleep(.4)
 check("bob's text before alice's cursor: both kept, alice's cursor stayed put", doc()[-1]=="XYabcd", doc()[-1])
 keys("\x7f\x7f"); time.sleep(.4)             # Backspace twice: deletes alice's "cd"
 check("Backspace deletes the right characters after bob's insert", doc()[-1]=="XYab", doc()[-1])
+# Enter and Backspace-join while bob types on the same lines: nobody's text is lost.
+def rev_now():
+    s=socket.create_connection(("127.0.0.1",12345)); s.settimeout(.6); s.sendall(b"OPEN notes\nGET\n"); out=b""
+    try:
+        while True:
+            d=s.recv(65536)
+            if not d: break
+            out+=d
+    except socket.timeout: pass
+    s.close(); t=out.decode(); return int(t[t.rindex("DOC "):].split("\n")[0].split()[3])
+r=rev_now()
+keys("\x1bOD\x1bOD\r"); time.sleep(.4)       # Left twice, Enter: "XY" / "ab"
+bob.sendall(f"@{r} CINS {n} 4 !\n".encode())    # bob, not having seen the Enter, types at the end of "XYab"
+pump(.6)
+keys("c"); time.sleep(.4)
+check("Enter splits the line and bob's text follows to the new line", doc()[-2:]==["XY","cab!"], doc()[-2:])
+r=rev_now()
+keys("\x01\x7f"); time.sleep(.4)              # Home, Backspace: join with "XY"
+bob.sendall(f"@{r} CINS {n+1} 0 _\n".encode())  # bob types at the start of the line alice just joined
+pump(.6)
+keys("Z"); time.sleep(.4)
+check("Backspace joins the lines and bob's text lands in the joined line, alice's cursor kept its place",
+      doc()[-1]=="XY_Zcab!" and len(doc())==n+1, doc()[-2:])
 keys("\x11", .5)                              # Ctrl+Q
 wp, st = 0, 0
 for _ in range(100):                          # up to 10 s (slower under sanitizers)

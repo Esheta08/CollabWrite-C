@@ -22,7 +22,7 @@ static int use_local_suggestions = 1;
 
 /* Commands the server understands. Anything else is not sent. */
 static const char *SERVER_COMMANDS[] = {
-    "INS", "DEL", "UPD", "CINS", "CDEL", "UNDO", "REDO", "SNAP", "GET", "PRINT",
+    "INS", "DEL", "UPD", "CINS", "CDEL", "SPLIT", "JOIN", "UNDO", "REDO", "SNAP", "GET", "PRINT",
     "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "WHO", "CURSOR", "BLAME",
     "VERSIONS", "DIFF", "RESTORE",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
@@ -41,12 +41,13 @@ static int is_word(const char *line, const char *word) {
 }
 
 static int is_server_command(const char *line) {
-    /* "@<rev> INS|DEL|UPD|CINS|CDEL ...": an edit based on an older revision. */
+    /* "@<rev> INS|DEL|UPD|CINS|CDEL|SPLIT|JOIN ...": an edit based on an older revision. */
     if (line[0] == '@') {
         const char *rest = line + first_word_len(line);
         while (isspace((unsigned char)*rest)) rest++;
         return is_word(rest, "INS") || is_word(rest, "DEL") || is_word(rest, "UPD") ||
-               is_word(rest, "CINS") || is_word(rest, "CDEL");
+               is_word(rest, "CINS") || is_word(rest, "CDEL") ||
+               is_word(rest, "SPLIT") || is_word(rest, "JOIN");
     }
     for (int i = 0; SERVER_COMMANDS[i]; i++)
         if (is_word(line, SERVER_COMMANDS[i])) return 1;
@@ -156,6 +157,8 @@ int main(int argc, char **argv) {
     printf("  UPD <pos> <text>      replace line at pos\n");
     printf("  CINS <pos> <col> <text>  insert text into line pos at column col\n");
     printf("  CDEL <pos> <col>      delete the character at column col of line pos\n");
+    printf("  SPLIT <pos> <col>     break line pos at column col (like Enter)\n");
+    printf("  JOIN <pos>            append line pos+1 to line pos\n");
     printf("  @<rev> <edit>         edit with positions as they were at revision rev; the\n");
     printf("                        server adjusts them for changes made since\n");
     printf("  UNDO / REDO / GET / PRINT\n");
