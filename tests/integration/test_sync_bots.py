@@ -63,10 +63,11 @@ check(f"{N} bots x {OPS} fast edits + undo/redo/restore chaos: every copy == ser
 # reload (and that is allowed here); the copies above must still agree.
 con=sqlite3.connect(DB); rows=[t for (t,) in con.execute("SELECT text FROM lines l JOIN documents d ON d.id=l.doc_id WHERE d.name='fuzz' ORDER BY line_no")]; con.close()
 check("database == server", rows==text)
-# Splits and typing may break the text up later, so look at the lines as the bots inserted them.
+# Splits and typing may break the text up later, so look at the lines as they were first saved:
+# whole, or (when a reload merged the edit) as characters, which are saved as UPD.
 con=sqlite3.connect(DB)
 spaced=con.execute("SELECT COUNT(*) FROM operations o JOIN documents d ON d.id=o.doc_id"
-                   " WHERE d.name='fuzz' AND o.type='INS' AND o.new_text LIKE '%-%   indented'").fetchone()[0]
+                   " WHERE d.name='fuzz' AND o.type IN ('INS','UPD') AND o.new_text LIKE '%-%   indented'").fetchone()[0]
 con.close()
 check("leading spaces of inserted text preserved end to end", spaced > 0, spaced)
 

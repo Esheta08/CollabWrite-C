@@ -267,7 +267,9 @@ Text that is not a command is not sent; the client shows completions for its las
 - A whole-line edit (`DEL`, `UPD`, or `UNDO`/`REDO`/`RESTORE`) of a line that someone is splitting
   or joining at that moment makes that person's editor reload the document. Nothing typed is
   lost, but the merge is worked out by comparing texts, so it can place text differently than a
-  live merge would. The same goes for merging after a lost connection.
+  live merge would. The same goes for merging after a lost connection. Unsent whole-line edits
+  (Ctrl+K) that clash are then sent character by character, so `HISTORY` and `UNDO` see many
+  small changes instead of one.
 - If the editor and the server are both stopped before the editor has reconnected, its unsent
   changes are gone: they are not saved to disk.
 - Two `UPD`s of the same line are resolved by keeping the later one.
