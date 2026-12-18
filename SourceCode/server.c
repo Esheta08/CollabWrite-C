@@ -760,26 +760,120 @@ static void open_command(Client *c, const char *name, int mode) {
     join_document(c, d);
 }
 
-/* LOGIN <name>: pick a display name. Tells the room about the change. */
-static void login_command(Client *c, const char *name) {
+/* ---------- user names and passwords ---------- */
+
+/*
+ * Anyone may use any free name, unless it has been protected with REGISTER:
+ * then LOGIN needs its password. Hashing takes a good fraction of a second, so
+ * it is always done without holding a lock.
+ */
+
+/* Check a password. After a wrong one, wait a second and reply ERR; after
+ * several, close the connection. */
+static int password_ok(Client *c, const char *password, const PasswordHash *stored) {
+    if (password_check(password, stored)) {
+        c->wrong_passwords = 0;
+        return 1;
+    }
+    sleep(1);
+    replyf(c, "ERR wrong password\n");
+    if (++c->wrong_passwords >= MAX_WRONG_PASSWORDS) {
+        printf("[SERVER] %s: too many wrong passwords\n", c->addr);
+        fflush(stdout);
+        shutdown(c->sock, SHUT_RD);     /* ends client_thread's loop */
+    }
+    return 0;
+}
+
+/* LOGIN <name> [<password>]: choose a user name. Tells the room about the change. */
+static void login_command(Client *c, char *args) {
+    char *name = args, *password = strchr(args, ' ');
+    if (password) *password++ = '\0';
     if (!valid_name(name, USER_NAME_MAX)) {
         replyf(c, "ERR user names are 1-%d letters, digits, '_', '-' or '.'\n", USER_NAME_MAX);
         return;
     }
-    char old[USER_NAME_MAX + 1];
-    pthread_mutex_lock(&clients_mutex);
-    if (name_in_use(name, c)) {
-        pthread_mutex_unlock(&clients_mutex);
-        replyf(c, "ERR name '%s' is already in use\n", name);
+    if (strcmp(name, c->user) == 0) {       /* already us: nothing to prove */
+        replyf(c, "WELCOME %s\n", c->user);
         return;
     }
-    snprintf(old, sizeof(old), "%s", c->user);
-    snprintf(c->user, sizeof(c->user), "%s", name);
-    pthread_mutex_unlock(&clients_mutex);
 
+    PasswordHash stored;
+    int has_password = storage_get_password(name, &stored);
+    if (has_password < 0) {
+        replyf(c, "ERR storage error\n");
+        return;
+    }
+    if (has_password && !password) {
+        replyf(c, "ERR password needed for '%s'\n", name);
+        return;
+    }
+    if (!has_password && password) {
+        replyf(c, "ERR '%s' has no password: use LOGIN %s, then REGISTER\n", name, name);
+        return;
+    }
+    if (has_password && !password_ok(c, password, &stored)) return;
+
+    char old[USER_NAME_MAX + 1];
+    pthread_mutex_lock(&clients_mutex);
+    const char *err = NULL;
+    if (name_in_use(name, c)) err = "ERR name '%s' is already in use\n";
+    /* Only the user holding a name can protect it, and nobody is now, so
+     * this settles whether that happened since we looked. */
+    else if (!has_password && storage_get_password(name, &stored) != 0) err = "ERR password needed for '%s'\n";
+    if (!err) {
+        snprintf(old, sizeof(old), "%s", c->user);
+        snprintf(c->user, sizeof(c->user), "%s", name);
+    }
+    pthread_mutex_unlock(&clients_mutex);
+    if (err) {
+        replyf(c, err, name);
+        return;
+    }
     replyf(c, "WELCOME %s\n", c->user);
-    if (strcmp(old, c->user) != 0)
-        broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
+    broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
+}
+
+/* REGISTER <password>: from now on, LOGIN as our current name needs it. */
+static void register_command(Client *c, const char *password) {
+    PasswordHash pw;
+    if (strncmp(c->user, "guest", 5) == 0) {     /* the server gives these names out itself */
+        replyf(c, "ERR names starting with 'guest' can't have a password: choose one with LOGIN first\n");
+        return;
+    }
+    int has_password = storage_get_password(c->user, &pw);
+    if (has_password > 0)
+        replyf(c, "ERR '%s' already has a password: use PASSWD <old> <new>\n", c->user);
+    else if (!password_valid(password))
+        replyf(c, "ERR passwords are %d-%d characters without spaces\n", PASSWORD_MIN, PASSWORD_MAX);
+    else if (has_password < 0 || password_make(password, &pw) < 0 || storage_set_password(c->user, &pw) < 0)
+        replyf(c, "ERR storage error\n");
+    else
+        replyf(c, "REGISTERED %s\n", c->user);
+}
+
+/* PASSWD <old> <new> */
+static void passwd_command(Client *c, char *args) {
+    PasswordHash pw;
+    char *new_password = strchr(args, ' ');
+    if (!new_password) {
+        replyf(c, "ERR usage: PASSWD <old password> <new password>\n");
+        return;
+    }
+    *new_password++ = '\0';
+    int has_password = storage_get_password(c->user, &pw);
+    if (has_password == 0)
+        replyf(c, "ERR '%s' has no password: use REGISTER <password>\n", c->user);
+    else if (!password_valid(new_password))
+        replyf(c, "ERR passwords are %d-%d characters without spaces\n", PASSWORD_MIN, PASSWORD_MAX);
+    else if (has_password < 0)
+        replyf(c, "ERR storage error\n");
+    else if (password_ok(c, args, &pw)) {
+        if (password_make(new_password, &pw) < 0 || storage_set_password(c->user, &pw) < 0)
+            replyf(c, "ERR storage error\n");
+        else
+            replyf(c, "PASSWORD changed\n");
+    }
 }
 
 /* Shut out older connections of the same session: an editor that reconnects may
@@ -1103,6 +1197,8 @@ static void handle_command(Client *c, char *line) {
     else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
     else if (strcmp(line, "LIST") == 0)       reply_owned(c, storage_list_docs());
     else if ((args = match_cmd(line, "LOGIN")))  login_command(c, args);
+    else if ((args = match_cmd(line, "REGISTER"))) register_command(c, args);
+    else if ((args = match_cmd(line, "PASSWD")))   passwd_command(c, args);
     else if ((args = match_cmd(line, "SESSION"))) session_command(c, args);
     else if (strcmp(line, "RESUME") == 0)     resume_command(c);
     else if (strcmp(line, "WHO") == 0)        who_command(c);
@@ -1193,8 +1289,10 @@ static void *client_thread(void *arg) {
         char *nl;
         while ((nl = memchr(acc + start, '\n', len - start)) != NULL) {
             *nl = '\0';
+            size_t cmd_len = (size_t)(nl - (acc + start));
             if (skipping) skipping = 0;
             else handle_command(c, acc + start);
+            password_wipe(acc + start, cmd_len);      /* it may have held a password */
             start = (size_t)(nl - acc) + 1;
         }
         memmove(acc, acc + start, len - start);
@@ -1222,16 +1320,20 @@ static void on_signal(int sig) {
 }
 
 static void usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db]\n", prog);
+    fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db]\n"
+                    "       %s [-d collabwrite.db] -r <user>   remove a forgotten password and exit\n",
+            prog, prog);
     exit(2);
 }
 
 int main(int argc, char **argv) {
     int opt;
-    while ((opt = getopt(argc, argv, "w:d:h")) != -1) {
+    const char *reset_user = NULL;
+    while ((opt = getopt(argc, argv, "w:d:r:h")) != -1) {
         switch (opt) {
             case 'w': g_dict_path = optarg; break;
             case 'd': g_db_path = optarg; break;
+            case 'r': reset_user = optarg; break;
             default:  usage(argv[0]);
         }
     }
@@ -1253,6 +1355,13 @@ int main(int argc, char **argv) {
     if (storage_open(g_db_path) < 0) {
         fprintf(stderr, "[SERVER] Could not open database %s\n", g_db_path);
         return 1;
+    }
+    if (reset_user) {
+        int rc = storage_remove_password(reset_user);
+        storage_close();
+        if (rc > 0) printf("Removed the password of '%s'.\n", reset_user);
+        else if (rc == 0) fprintf(stderr, "'%s' has no password.\n", reset_user);
+        return rc > 0 ? 0 : 1;
     }
     printf("[SERVER] Using database %s\n", g_db_path);
 

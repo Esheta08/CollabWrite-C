@@ -1,6 +1,7 @@
 #ifndef STORAGE_H
 #define STORAGE_H
 
+#include "password.h"
 #include "text_buffer.h"
 
 /*
@@ -43,6 +44,11 @@ int storage_load_doc(int doc_id, TextBuffer *tb, long *rev);
  */
 long storage_record_edit(int doc_id, const char *user, const char *session, const char *source,
                          int type, int pos, const char *old_text, const char *new_text);
+
+/* Passwords that protect user names. */
+int storage_get_password(const char *user, PasswordHash *out);   /* 1 found, 0 none, -1 error */
+int storage_set_password(const char *user, const PasswordHash *pw);   /* add or replace; 0 or -1 */
+int storage_remove_password(const char *user);                   /* 1 removed, 0 none, -1 error */
 
 /* The revision made by the newest edit saved with this session, 0 if none, -1
  * on error. Saved together with the edit itself, so an editor that lost its

@@ -34,12 +34,12 @@ make test-asan   # the same on an AddressSanitizer build
 python3 tests/run_tests.py editor revisions   # only tests whose name contains a word
 ```
 
-`tests/unit` holds C tests of the line diff, the OT rules (random cases for line, character
+`tests/unit` holds C tests of the line diff, password hashing (against published results), the OT rules (random cases for line, character
 and split/join edits, checked against line and character identities, plus a check that the
 server's and the clients' rules give the same text for every pair of edits) and the editor's
 sync module (random interleavings of four editors and a simulated server, also with connections
 being cut, which must all end with the same text and every typed character exactly once). `tests/integration` holds Python scripts that start a real server on port 12345 with
-a database in a temporary folder: documents and storage, users and presence, versions, revisions
+a database in a temporary folder: documents and storage, users and presence, passwords, versions, revisions
 and conflicts, a client that stops reading, sync bots editing at once (including four typing into
 one line, and four typing, pressing Enter and joining lines in one document, where no keystroke
 may be lost), bots and the editor losing their connections while the server is killed and
@@ -122,6 +122,12 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
 - Each user has a cursor (the line they are on). It moves to the line you edit, can be set with
   `CURSOR <line>`, and shifts automatically when someone inserts or deletes lines above it.
   `WHO` lists everyone in the document with their cursor.
+- `REGISTER` protects your user name with a password: from then on `LOGIN` needs it, and the
+  editor and the client ask for it without showing it. `PASSWD` changes it. Names that nobody has
+  registered stay free for anyone. After 5 wrong passwords the server closes the connection.
+- Only a salted, slow hash of each password is stored (PBKDF2-HMAC-SHA256, 600,000 rounds). If
+  someone forgets theirs, `./server [-d collabwrite.db] -r <user>` removes it, also while the
+  server is running; the name is then free for anyone to log in as and register again.
 - `BLAME` shows who last changed each line and when.
 
 ## Versions
@@ -240,7 +246,9 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `OPEN <name>` | `OPENED <name> rev <n>` and the document's text |
 | `LIST` | `DOCS <count>` then one `<name> <lines> lines, rev <rev>` per document |
 | `HISTORY [n]` | `HISTORY <count>` then up to n changes (default 10, max 100), newest first |
-| `LOGIN <name>` | `WELCOME <name>`; others in the document get `RENAME <old> <new>` |
+| `LOGIN <name> [<password>]` | `WELCOME <name>`; others in the document get `RENAME <old> <new>`. For a protected name without its password: `ERR password needed for '<name>'` |
+| `REGISTER <password>` | `REGISTERED <name>`: protects your current name. 8-128 characters, no spaces |
+| `PASSWD <old> <new>` | `PASSWORD changed` |
 | `SESSION <id>` | `SESSION ok`. Names this editor session (1-64 letters, digits, `_`, `-`, `.`; use a random one). Any older connection with the same id is closed, and its edits are no longer accepted |
 | `RESUME` | `RESUME <rev>`, then the document as for `GET`. `<rev>` is the revision of this session's last `@<rev>` edit in this document (0 if none), so a client that lost its connection can tell whether its last edit was applied. Also works after a server restart |
 | `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
@@ -280,6 +288,9 @@ Text that is not a command is not sent; the client shows completions for its las
   `HISTORY` log are saved).
 - `DIFF` refuses very large changes (over about 4 million line pairs after skipping the common
   beginning and end); `RESTORE` then replaces every line instead.
-- There are no passwords: anyone can log in as any name that is not currently connected.
+- Passwords protect names, not documents: guests can still read and change everything.
+- Nothing is encrypted on the network, passwords included. Outside a trusted network, connect
+  through something that is, such as an SSH tunnel (`ssh -L 12345:localhost:12345 <server>`, then
+  connect to 127.0.0.1), and don't use a password you use elsewhere.
 - Lines written before user names existed have no author in `BLAME` (shown as `-`).
 

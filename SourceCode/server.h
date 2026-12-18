@@ -10,6 +10,7 @@
 #define DOC_NAME_MAX 64
 #define USER_NAME_MAX 32
 #define SESSION_MAX 64
+#define MAX_WRONG_PASSWORDS 5   /* then the connection is closed */
 
 /* How many recent changes each document remembers for adjusting edits made
  * against an older revision (see ot.h). Older revisions must resync with GET. */
@@ -65,6 +66,7 @@ typedef struct Client {
     Document *doc;                  /* document this client has open (its "room") */
     int cursor;                     /* line this client is on in its document */
     char session[SESSION_MAX + 1];  /* set by SESSION; "" if none */
+    int wrong_passwords;            /* since the last right one */
     int replaced;                   /* the same session has connected again: this connection
                                        may not edit any more. Set holding both doc->lock and
                                        clients_mutex, so either one is enough to read it. */

@@ -26,6 +26,7 @@
 
 #include "doc_sync.h"
 #include "network.h"
+#include "password.h"
 
 #define MAX_LINE 4000          /* longest line the editor will build */
 #define MAX_USERS 64
@@ -56,6 +57,10 @@ static int conn_failed;                /* a send failed: noticed by the main loo
 static struct sockaddr_in server_addr;
 static char session[33];               /* random id, so the server recognises us again */
 static char login_name[64];            /* who we were when the connection was lost */
+/* Our password, kept so that we can log in again after losing the connection.
+ * new_password is one we sent; it becomes ours when the server accepts it. */
+static char password[PASSWORD_MAX + 1], password_name[64];
+static char new_password[PASSWORD_MAX + 1], new_password_name[64];
 static int resume_sent;
 static int retry_delay = 1;
 static time_t retry_at, last_heard, attempt_started;
@@ -81,6 +86,14 @@ static char ov_title[256];
 
 static int prompting;                  /* typing a server command at the bottom */
 static char prompt_buf[1024];
+static enum {                          /* what is being typed there */
+    ASK_COMMAND,
+    ASK_LOGIN,                         /* the password of ask_name */
+    ASK_OLD, ASK_NEW, ASK_REPEAT       /* setting or changing our password */
+} asking;
+static char ask_name[64];
+static int ask_wrong;                  /* the last password for it was wrong */
+static char ask_old[PASSWORD_MAX + 1], ask_new[PASSWORD_MAX + 1];
 static int prompt_len;
 
 static char inbuf[1 << 16];
@@ -111,6 +124,42 @@ static void send_edits(void) {
     if (!out) return;
     if (send_all(sock, out, strlen(out)) < 0) conn_failed = 1;
     free(out);
+}
+
+static void send_login(const char *name, const char *pw) {
+    snprintf(new_password_name, sizeof(new_password_name), "%s", name);
+    snprintf(new_password, sizeof(new_password), "%s", pw);
+    send_line("LOGIN %s %s", name, pw);
+}
+
+/* The server accepted the password we sent last for this name. */
+static void password_accepted(const char *name) {
+    if (!new_password[0] || strcmp(name, new_password_name) != 0) return;
+    snprintf(password, sizeof(password), "%s", new_password);
+    snprintf(password_name, sizeof(password_name), "%s", name);
+    password_wipe(new_password, sizeof(new_password));
+}
+
+static void ask(int what) {
+    password_wipe(prompt_buf, sizeof(prompt_buf));
+    prompt_len = 0;
+    prompting = 1;
+    asking = what;
+}
+
+static const char *ask_label(void) {
+    static char label[128];
+    switch (asking) {
+        case ASK_COMMAND: return "command> ";
+        case ASK_LOGIN:
+            snprintf(label, sizeof(label), "%sassword for %s (Esc: stay a guest): ",
+                     ask_wrong ? "Wrong password. P" : "P", ask_name);
+            return label;
+        case ASK_OLD:     return "Current password: ";
+        case ASK_NEW:     return "New password (at least 8 characters, no spaces): ";
+        case ASK_REPEAT:  return "New password again: ";
+    }
+    return "";
 }
 
 /* For commands only the server can carry out. */
@@ -187,6 +236,10 @@ static void connection_lost(void) {
         retry_delay = 1;
         set_status("Connection lost. Keep typing: your changes will be merged when it is back.");
     }
+    if (prompting && asking == ASK_LOGIN) {       /* asked again once we are back */
+        snprintf(login_name, sizeof(login_name), "%s", ask_name);
+        prompting = 0;
+    }
     if (want_doc) {                    /* never got to our document: start afresh */
         sync_free(&doc);
         sync_init(&doc);
@@ -209,7 +262,8 @@ static void connected(void) {
     /* SESSION first: it shuts out our old connection, if the server still has
      * it, which also frees our name. RESUME follows once OPENED arrives. */
     send_line("SESSION %s", session);
-    if (login_name[0]) send_line("LOGIN %s", login_name);
+    if (login_name[0] && password[0] && strcmp(login_name, password_name) == 0) send_login(login_name, password);
+    else if (login_name[0]) send_line("LOGIN %s", login_name);
     send_line("OPEN %s", want_doc ? want_doc : docname);
 }
 
@@ -388,6 +442,7 @@ static void show_help(void) {
         "Ctrl+Z/Ctrl+Y  undo / redo (shared by everyone in the document)",
         "Ctrl+W         who is here and which line they are on",
         "Ctrl+P         type any server command, e.g. VERSIONS, DIFF 1,",
+        "               or REGISTER to protect your name with a password,",
         "               RESTORE 2, HISTORY 20, BLAME, OPEN notes, LIST",
         "Ctrl+G         this help",
         "Ctrl+Q         quit",
@@ -477,6 +532,25 @@ static void handle_server_line(char *raw) {
     int n;
     if (sscanf(line, "WELCOME %63s", a) == 1) {
         snprintf(me, sizeof(me), "%s", a);
+        password_accepted(a);
+    } else if (sscanf(line, "REGISTERED %63s", a) == 1) {
+        password_accepted(a);
+        set_status("The name %s is now protected by your password", a);
+    } else if (strcmp(line, "PASSWORD changed") == 0) {
+        password_accepted(me);
+        set_status("Password changed");
+    } else if (sscanf(line, "ERR password needed for '%63[^']'", a) == 1) {
+        snprintf(ask_name, sizeof(ask_name), "%s", a);
+        ask_wrong = 0;
+        ask(ASK_LOGIN);
+    } else if (strcmp(line, "ERR wrong password") == 0) {
+        set_status("Wrong password");
+        if (new_password[0] && strcmp(new_password_name, me) != 0) {     /* we were logging in */
+            snprintf(ask_name, sizeof(ask_name), "%s", new_password_name);
+            ask_wrong = 1;
+            ask(ASK_LOGIN);
+        }
+        password_wipe(new_password, sizeof(new_password));
     } else if (strcmp(line, "SESSION ok") == 0) {
         /* expected */
     } else if (conn == RESUMING && strncmp(line, "OPENED ", 7) == 0) {
@@ -619,9 +693,14 @@ static void draw(void) {
     attroff(COLOR_PAIR(3));
 
     /* status or prompt */
+    int prompt_col = 0;
     if (prompting) {
-        mvprintw(H - 1, 0, "command> ");
-        put_text(H - 1, 9, prompt_buf, W - 10);
+        char shown[sizeof(prompt_buf)];
+        snprintf(shown, sizeof(shown), "%s", prompt_buf);
+        if (asking != ASK_COMMAND) memset(shown, '*', strlen(shown));
+        prompt_col = (int)strlen(ask_label());
+        put_text(H - 1, 0, ask_label(), W - 1);
+        put_text(H - 1, prompt_col, shown, W - prompt_col - 1);
     } else {
         put_text(H - 1, 0, status_msg, W - 1);
     }
@@ -643,13 +722,74 @@ static void draw(void) {
         curs_set(0);
     } else {
         curs_set(1);
-        if (prompting) move(H - 1, 9 + prompt_len);
+        if (prompting) move(H - 1, prompt_col + prompt_len < W ? prompt_col + prompt_len : W - 1);
         else move(1 + cy - top, GUTTER + cx - left);
     }
     refresh();
 }
 
 /* ---------- keys ---------- */
+
+/* Is this command cmd, with or without arguments? */
+static int command_is(const char *line, const char *cmd) {
+    size_t n = strlen(cmd);
+    return strncmp(line, cmd, n) == 0 && (line[n] == '\0' || line[n] == ' ');
+}
+
+/* Enter was pressed in the prompt. Passwords are only ever typed hidden, so
+ * commands that take one ask for it. */
+static void prompt_entered(void) {
+    if (asking != ASK_COMMAND && asking != ASK_LOGIN && !password_valid(prompt_buf) && asking != ASK_OLD) {
+        set_status("Not changed: passwords are %d-%d characters without spaces", PASSWORD_MIN, PASSWORD_MAX);
+        password_wipe(ask_old, sizeof(ask_old));
+        return;
+    }
+    switch (asking) {
+        case ASK_COMMAND:
+            if (!need_server()) return;
+            if (command_is(prompt_buf, "REGISTER")) {
+                ask_old[0] = '\0';
+                ask(ASK_NEW);
+            } else if (command_is(prompt_buf, "PASSWD")) {
+                ask(ASK_OLD);
+            } else {
+                if (command_is(prompt_buf, "LOGIN") && prompt_buf[5]) {    /* drop a visible password */
+                    char *space = strchr(prompt_buf + 6, ' ');
+                    if (space) *space = '\0';
+                }
+                send_line("%s", prompt_buf);
+            }
+            return;
+        case ASK_LOGIN:
+            if (strchr(prompt_buf, ' ') || (conn != ONLINE && conn != RESUMING)) {
+                ask_wrong = 1;
+                ask(ASK_LOGIN);
+                return;
+            }
+            set_status("Logging in as %s...", ask_name);
+            send_login(ask_name, prompt_buf);
+            return;
+        case ASK_OLD:
+            snprintf(ask_old, sizeof(ask_old), "%s", prompt_buf);
+            ask(ASK_NEW);
+            return;
+        case ASK_NEW:
+            snprintf(ask_new, sizeof(ask_new), "%s", prompt_buf);
+            ask(ASK_REPEAT);
+            return;
+        case ASK_REPEAT:
+            if (strcmp(ask_new, prompt_buf) != 0) set_status("Not changed: the two passwords differ");
+            else if (need_server()) {
+                snprintf(new_password_name, sizeof(new_password_name), "%s", me);
+                snprintf(new_password, sizeof(new_password), "%s", ask_new);
+                if (ask_old[0]) send_line("PASSWD %s %s", ask_old, ask_new);
+                else send_line("REGISTER %s", ask_new);
+            }
+            password_wipe(ask_old, sizeof(ask_old));
+            password_wipe(ask_new, sizeof(ask_new));
+            return;
+    }
+}
 
 static int handle_key(int ch) {
     int H, W;
@@ -669,12 +809,15 @@ static int handle_key(int ch) {
     if (prompting) {
         if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
             prompting = 0;
-            if (prompt_len > 0 && need_server()) send_line("%s", prompt_buf);
+            if (prompt_len > 0) prompt_entered();
+            if (!prompting) password_wipe(prompt_buf, sizeof(prompt_buf));
         } else if (ch == 27 || ch == CTRL('c')) {
             prompting = 0;
+            password_wipe(prompt_buf, sizeof(prompt_buf));
+            if (asking == ASK_LOGIN) set_status("Not logged in as %s; you are %s", ask_name, me);
         } else if ((ch == KEY_BACKSPACE || ch == 127 || ch == 8) && prompt_len > 0) {
             prompt_buf[--prompt_len] = '\0';
-        } else if (ch >= 32 && ch < 127 && prompt_len < (int)sizeof(prompt_buf) - 1) {
+        } else if (ch >= 32 && ch < 127 && prompt_len < (asking == ASK_COMMAND ? (int)sizeof(prompt_buf) - 1 : PASSWORD_MAX)) {
             prompt_buf[prompt_len++] = (char)ch;
             prompt_buf[prompt_len] = '\0';
         }
@@ -724,7 +867,7 @@ static int handle_key(int ch) {
                 ov_add(row);
             }
             break;
-        case CTRL('p'): prompting = 1; prompt_len = 0; prompt_buf[0] = '\0'; break;
+        case CTRL('p'): ask(ASK_COMMAND); break;
         case CTRL('g'): case KEY_F(1): show_help(); break;
         case KEY_RESIZE: break;
         case 27: {
@@ -841,6 +984,7 @@ int main(int argc, char **argv) {
     if (conn != ONLINE || conn_failed) fprintf(stderr, "Disconnected from server.\n");
     if (unsent) fprintf(stderr, "Note: your last changes may not have reached the server.\n");
     if (sock >= 0) close(sock);
+    password_wipe(password, sizeof(password));
     sync_free(&doc);
     ov_clear();
     return unsent;

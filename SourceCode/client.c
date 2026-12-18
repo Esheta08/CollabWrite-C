@@ -7,6 +7,8 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <ctype.h>
+#include <termios.h>
+#include <time.h>
 
 #include "network.h"
 #include "trie_suggest.h"
@@ -16,6 +18,7 @@
 #endif
 
 #define USER_NAME_LEN 64
+#define PASSWORD_LEN 160
 
 static int sockfd;
 static int use_local_suggestions = 1;
@@ -23,7 +26,7 @@ static int use_local_suggestions = 1;
 /* Commands the server understands. Anything else is not sent. */
 static const char *SERVER_COMMANDS[] = {
     "INS", "DEL", "UPD", "CINS", "CDEL", "SPLIT", "JOIN", "UNDO", "REDO", "SNAP", "GET", "PRINT",
-    "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "WHO", "CURSOR", "BLAME",
+    "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "REGISTER", "PASSWD", "WHO", "CURSOR", "BLAME",
     "VERSIONS", "DIFF", "RESTORE",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
 };
@@ -54,14 +57,107 @@ static int is_server_command(const char *line) {
     return 0;
 }
 
+/* The answer to the last LOGIN, for the main thread to wait for. */
+static pthread_mutex_t login_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t login_cond = PTHREAD_COND_INITIALIZER;
+static enum { LOGIN_WAITING, LOGIN_DONE, LOGIN_NEEDS_PASSWORD } login_state = LOGIN_DONE;
+static char login_as[USER_NAME_LEN];
+
+static void login_answer(const char *line) {
+    char name[USER_NAME_LEN];
+    int state = LOGIN_WAITING;
+    if (strncmp(line, "ERR password needed", 19) == 0) state = LOGIN_NEEDS_PASSWORD;
+    else if (strncmp(line, "ERR ", 4) == 0) state = LOGIN_DONE;
+    pthread_mutex_lock(&login_mutex);
+    /* (The greeting is a WELCOME too, with a guest name.) */
+    if (sscanf(line, "WELCOME %63s", name) == 1 && strcmp(name, login_as) == 0) state = LOGIN_DONE;
+    if (state != LOGIN_WAITING && login_state == LOGIN_WAITING) {
+        login_state = state;
+        pthread_cond_signal(&login_cond);
+    }
+    pthread_mutex_unlock(&login_mutex);
+}
+
+/* Read a line without showing it. Returns 0, or -1 if there is nothing. */
+static int read_hidden(const char *prompt, char *out, size_t size) {
+    struct termios old, hidden;
+    if (tcgetattr(STDIN_FILENO, &old) < 0) return -1;
+    hidden = old;
+    hidden.c_lflag &= ~(tcflag_t)ECHO;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &hidden);
+    printf("%s", prompt);
+    fflush(stdout);
+    char *ok = fgets(out, (int)size, stdin);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &old);
+    printf("\n");
+    if (!ok) return -1;
+    out[strcspn(out, "\r\n")] = '\0';
+    return out[0] ? 0 : -1;
+}
+
+/* Send "LOGIN <name>"; if that name has a password, ask for it. */
+static void login(const char *name) {
+    char msg[USER_NAME_LEN + PASSWORD_LEN + 16], pw[PASSWORD_LEN], prompt[USER_NAME_LEN + 32];
+    pthread_mutex_lock(&login_mutex);
+    snprintf(login_as, sizeof(login_as), "%s", name);
+    login_state = LOGIN_WAITING;
+    pthread_mutex_unlock(&login_mutex);
+    int n = snprintf(msg, sizeof(msg), "LOGIN %s\n", name);
+    send_all(sockfd, msg, (size_t)n);
+
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    pthread_mutex_lock(&login_mutex);
+    while (login_state == LOGIN_WAITING && pthread_cond_timedwait(&login_cond, &login_mutex, &until) == 0) ;
+    int needs = login_state == LOGIN_NEEDS_PASSWORD;
+    login_state = LOGIN_DONE;
+    pthread_mutex_unlock(&login_mutex);
+    if (!needs || !isatty(STDIN_FILENO)) return;
+
+    snprintf(prompt, sizeof(prompt), "Password for %s: ", name);
+    if (read_hidden(prompt, pw, sizeof(pw)) < 0) return;
+    n = snprintf(msg, sizeof(msg), "LOGIN %s %s\n", name, pw);
+    send_all(sockfd, msg, (size_t)n);
+    memset(msg, 0, sizeof(msg));
+    memset(pw, 0, sizeof(pw));
+}
+
+/* REGISTER and PASSWD typed without a password at a terminal: ask for it. */
+static void set_password(int change) {
+    char old[PASSWORD_LEN] = "", pw[PASSWORD_LEN], again[PASSWORD_LEN], msg[2 * PASSWORD_LEN + 16];
+    if (change && read_hidden("Current password: ", old, sizeof(old)) < 0) return;
+    if (read_hidden("New password (at least 8 characters, no spaces): ", pw, sizeof(pw)) < 0 ||
+        read_hidden("New password again: ", again, sizeof(again)) < 0) return;
+    if (strcmp(pw, again) != 0) {
+        printf("Not changed: the two passwords differ.\n");
+        return;
+    }
+    int n = change ? snprintf(msg, sizeof(msg), "PASSWD %s %s\n", old, pw)
+                   : snprintf(msg, sizeof(msg), "REGISTER %s\n", pw);
+    send_all(sockfd, msg, (size_t)n);
+    memset(msg, 0, sizeof(msg));
+}
+
 static void *recv_thread(void *arg) {
     (void)arg;
     char buf[BUFSIZE];
+    char line[128];             /* the line being received, cut short if long */
+    size_t len = 0;
     ssize_t n;
     while ((n = recv(sockfd, buf, sizeof(buf) - 1, 0)) > 0) {
         buf[n] = '\0';
         printf("\n[SERVER] %s", buf);
         fflush(stdout);
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] != '\n') {
+                if (len < sizeof(line) - 1) line[len++] = buf[i];
+                continue;
+            }
+            line[len] = '\0';
+            login_answer(line);
+            len = 0;
+        }
     }
     printf("\nDisconnected from server.\n");
     exit(0);
@@ -166,7 +262,9 @@ int main(int argc, char **argv) {
     printf("  OPEN <name>           switch to an existing document\n");
     printf("  LIST                  list all documents\n");
     printf("  HISTORY [n]           last n changes to this document (default 10)\n");
-    printf("  LOGIN <name>          choose your user name\n");
+    printf("  LOGIN <name>          choose your user name (asks for its password if it has one)\n");
+    printf("  REGISTER              protect your user name with a password\n");
+    printf("  PASSWD                change your password\n");
     printf("  WHO                   who is in this document and which line they are on\n");
     printf("  CURSOR <line>         tell others which line you are on\n");
     printf("  BLAME                 who last changed each line, and when\n");
@@ -183,9 +281,7 @@ int main(int argc, char **argv) {
     pthread_create(&tid, NULL, recv_thread, NULL);
 
     if (user_name) {
-        char login[USER_NAME_LEN + 16];
-        int n = snprintf(login, sizeof(login), "LOGIN %s\n", user_name);
-        if (n > 0 && (size_t)n < sizeof(login)) send_all(sockfd, login, (size_t)n);
+        if (strlen(user_name) < USER_NAME_LEN) login(user_name);
         else fprintf(stderr, "User name too long; staying a guest.\n");
     }
 
@@ -207,6 +303,19 @@ int main(int argc, char **argv) {
         if (!is_server_command(line)) {
             try_autocomplete(line);
             continue;
+        }
+
+        /* At a terminal, passwords are asked for instead of shown. */
+        if (isatty(STDIN_FILENO)) {
+            char name[USER_NAME_LEN], extra;
+            if (strcmp(line, "REGISTER") == 0 || strcmp(line, "PASSWD") == 0) {
+                set_password(line[0] == 'P');
+                continue;
+            }
+            if (sscanf(line, "LOGIN %63s %c", name, &extra) == 1) {
+                login(name);
+                continue;
+            }
         }
 
         size_t len = strlen(line);

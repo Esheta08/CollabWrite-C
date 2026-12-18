@@ -11,20 +11,26 @@ HEADERS = $(wildcard $(SRC)/*.h)
 
 all: server client editor
 
-server: $(COMMON) $(SRC)/storage.c $(SRC)/server.c $(HEADERS)
-	$(CC) $(CFLAGS) $(COMMON) $(SRC)/storage.c $(SRC)/server.c -o $@ $(LDLIBS)
+server: $(COMMON) $(SRC)/storage.c $(SRC)/server.c build/password.o $(HEADERS)
+	$(CC) $(CFLAGS) $(COMMON) $(SRC)/storage.c $(SRC)/server.c build/password.o -o $@ $(LDLIBS)
+
+# Password hashing is slow on purpose, but should cost the server no more than
+# it costs someone guessing: optimise it, also in debug and sanitizer builds.
+build/password.o: $(SRC)/password.c $(SRC)/password.h
+	mkdir -p build
+	$(CC) -Wall -Wextra -O2 -c $(SRC)/password.c -o $@
 
 client: $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c $(HEADERS)
 	$(CC) $(CFLAGS) $(SRC)/trie_suggest.c $(SRC)/network.c $(SRC)/client.c -o $@
 
 EDITOR_SRC = $(SRC)/editor.c $(SRC)/doc_sync.c $(SRC)/ot.c $(SRC)/diff.c $(SRC)/network.c
 
-editor: $(EDITOR_SRC) $(HEADERS)
-	$(CC) $(CFLAGS) $(EDITOR_SRC) -o $@ -lncurses
+editor: $(EDITOR_SRC) build/password.o $(HEADERS)
+	$(CC) $(CFLAGS) $(EDITOR_SRC) build/password.o -o $@ -lncurses
 
 # Tests (see tests/run_tests.py). Unit tests and helpers go in build/tests.
 TEST_BIN = build/tests
-TEST_PROGRAMS = $(TEST_BIN)/test_diff $(TEST_BIN)/test_ot $(TEST_BIN)/test_doc_sync $(TEST_BIN)/sync_bot
+TEST_PROGRAMS = $(TEST_BIN)/test_diff $(TEST_BIN)/test_password $(TEST_BIN)/test_ot $(TEST_BIN)/test_doc_sync $(TEST_BIN)/sync_bot
 
 test-build: all $(TEST_PROGRAMS)
 
@@ -33,6 +39,9 @@ $(TEST_BIN):
 
 $(TEST_BIN)/test_diff: tests/unit/test_diff.c $(SRC)/diff.c $(HEADERS) | $(TEST_BIN)
 	$(CC) $(CFLAGS) tests/unit/test_diff.c $(SRC)/diff.c -o $@
+
+$(TEST_BIN)/test_password: tests/unit/test_password.c $(SRC)/password.c $(HEADERS) | $(TEST_BIN)
+	$(CC) $(CFLAGS) tests/unit/test_password.c $(SRC)/password.c -o $@
 
 $(TEST_BIN)/test_ot: tests/unit/test_ot.c $(SRC)/ot.c $(HEADERS) | $(TEST_BIN)
 	$(CC) $(CFLAGS) tests/unit/test_ot.c $(SRC)/ot.c -o $@

@@ -10,8 +10,9 @@
 
 /* 1: initial; 2: lines.author, lines.updated_at;
  * 3: versions table, documents.current_vid, 'restore' operations;
- * 4: 'SPLIT' and 'JOIN' operations; 5: operations.session */
-#define SCHEMA_VERSION 5
+ * 4: 'SPLIT' and 'JOIN' operations; 5: operations.session;
+ * 6: accounts table */
+#define SCHEMA_VERSION 6
 
 /* The operations log: one row per change, numbered per document. */
 #define OPERATIONS_COLUMNS \
@@ -64,6 +65,14 @@ static const char *SCHEMA =
     "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
     "  content    TEXT NOT NULL,"
     "  PRIMARY KEY (doc_id, vid)"
+    ");"
+    /* User names protected by a password (see password.h). */
+    "CREATE TABLE IF NOT EXISTS accounts ("
+    "  name       TEXT PRIMARY KEY NOT NULL,"
+    "  salt       BLOB NOT NULL,"
+    "  hash       BLOB NOT NULL,"
+    "  iterations INTEGER NOT NULL,"
+    "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
     ");";
 
 /* Prepared once in storage_open, reused for every call. */
@@ -72,7 +81,7 @@ enum {
     ST_SHIFT, ST_UNFLIP, ST_INSERT_LINE, ST_DELETE_LINE, ST_UPDATE_LINE,
     ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME,
     ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
-    ST_LAST_SESSION_REV,
+    ST_LAST_SESSION_REV, ST_GET_PASSWORD, ST_SET_PASSWORD, ST_REMOVE_PASSWORD,
     ST_COUNT
 };
 
@@ -98,6 +107,11 @@ static const char *SQL[ST_COUNT] = {
                        " old_text, new_text, session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     [ST_LAST_SESSION_REV] = "SELECT COALESCE(MAX(rev), 0) FROM operations"
                        " WHERE doc_id = ?1 AND session = ?2",
+    [ST_GET_PASSWORD] = "SELECT salt, hash, iterations FROM accounts WHERE name = ?1",
+    [ST_SET_PASSWORD] = "INSERT INTO accounts(name, salt, hash, iterations) VALUES (?1, ?2, ?3, ?4)"
+                       " ON CONFLICT(name) DO UPDATE SET salt = excluded.salt, hash = excluded.hash,"
+                       " iterations = excluded.iterations",
+    [ST_REMOVE_PASSWORD] = "DELETE FROM accounts WHERE name = ?1",
     [ST_LIST_DOCS]   = "SELECT d.name, d.head_rev,"
                        " (SELECT COUNT(*) FROM lines l WHERE l.doc_id = d.id)"
                        " FROM documents d ORDER BY d.name",
@@ -453,6 +467,58 @@ long storage_record_edit(int doc_id, const char *user, const char *session, cons
     }
     pthread_mutex_unlock(&db_mutex);
     return rev;
+}
+
+int storage_get_password(const char *user, PasswordHash *out) {
+    pthread_mutex_lock(&db_mutex);
+    int found = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_GET_PASSWORD);
+        sqlite3_bind_text(s, 1, user, -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) found = 0;
+        else if (rc == SQLITE_ROW && sqlite3_column_bytes(s, 0) == PASSWORD_SALT_LEN &&
+                 sqlite3_column_bytes(s, 1) == PASSWORD_HASH_LEN) {
+            memcpy(out->salt, sqlite3_column_blob(s, 0), PASSWORD_SALT_LEN);
+            memcpy(out->hash, sqlite3_column_blob(s, 1), PASSWORD_HASH_LEN);
+            out->iterations = sqlite3_column_int(s, 2);
+            found = 1;
+        } else {
+            fprintf(stderr, "[STORAGE] Cannot read the password of '%s'\n", user);
+        }
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return found;
+}
+
+int storage_set_password(const char *user, const PasswordHash *pw) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_SET_PASSWORD);
+        sqlite3_bind_text(s, 1, user, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(s, 2, pw->salt, PASSWORD_SALT_LEN, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(s, 3, pw->hash, PASSWORD_HASH_LEN, SQLITE_TRANSIENT);
+        sqlite3_bind_int(s, 4, pw->iterations);
+        rc = step_done(s);
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_remove_password(const char *user) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_REMOVE_PASSWORD);
+        sqlite3_bind_text(s, 1, user, -1, SQLITE_TRANSIENT);
+        if (step_done(s) == 0) rc = sqlite3_changes(db) > 0;
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
 }
 
 long storage_last_session_rev(int doc_id, const char *session) {
