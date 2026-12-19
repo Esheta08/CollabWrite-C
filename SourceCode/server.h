@@ -1,12 +1,32 @@
 #ifndef SERVER_H
 #define SERVER_H
 
-#include "network.h"
+/*
+ * What the server's source files share. server.c is the program itself; the
+ * others are listed below with what they offer.
+ */
+
 #include <pthread.h>
 
+#include "network.h"
 #include "text_buffer.h"
 #include "trie_suggest.h"
 
+/*
+ * Locking rules (always take locks in this order, never the reverse)
+ *   docs_mutex    : the list of open documents.
+ *   doc->lock     : one document's text, undo/redo history, rev and recent changes.
+ *                   Edits are saved and broadcast while it is held, so every
+ *                   client in the room sees edits in the order they were applied.
+ *   clients_mutex : the client list and each client's name, open document and cursor.
+ *   c->out_lock   : one client's outgoing queue. Taken last, held only briefly;
+ *                   nothing ever waits on the network while holding any lock.
+ *                   A client's own thread may read its own fields without it,
+ *                   because it is the only thread that changes them (cursors
+ *                   moved by other people's edits are only read under the lock).
+ *   storage       : SQLite access has its own internal lock, taken last.
+ *   dict_mutex    : the trie and the dictionary file. Never nested with the others.
+ */
 #define DOC_NAME_MAX 64
 #define USER_NAME_MAX 32
 #define SESSION_MAX 64
@@ -22,6 +42,7 @@ typedef struct {
     int col, len;                   /* CINS/CDEL: column; CINS: characters inserted */
     char user[USER_NAME_MAX + 1];
 } OpRecord;
+
 #define DEFAULT_DOC "default"
 
 /* An open document: its in-memory copy plus everything that belongs to it. */
@@ -73,6 +94,8 @@ typedef struct Client {
     struct Client *next;
 } Client;
 
+/* ---------- clients.c: the client list and sending ---------- */
+
 extern Client *clients;
 extern pthread_mutex_t clients_mutex;
 
@@ -89,9 +112,64 @@ void client_send(Client *c, const char *msg, size_t len);
 /* Send msg to every client that has document d open, except `except` (may be NULL). */
 void broadcast_doc(Document *d, const char *msg, Client *except);
 
+/* Is another client using this name? Caller holds clients_mutex. */
+int name_in_use(const char *name, const Client *except);
+
+/* The same, printf-style. */
+void broadcast_docf(Document *d, Client *except, const char *fmt, ...);
+void replyf(Client *c, const char *fmt, ...);
+
+/* The thread that sends c's queued messages. */
+void *writer_thread(void *arg);
+/* Stop c's writer, close the connection and free c (after remove_client). */
+void finish_client(Client *c, int writer_started);
+
+/* ---------- dictionary.c: word suggestions ---------- */
+
+/* Also remembers the file, to add new words to it. */
+void load_dictionary(const char *filename);
+void learn_words(const char *text);
 void handle_autocomplete_request(Client *c, const char *prefix);
 void handle_autocorrect_request(Client *c, const char *word);
 
-void load_dictionary(const char *filename);
+/* ---------- documents.c: open documents ---------- */
+
+enum { DOC_OPEN, DOC_CREATE, DOC_OPEN_OR_CREATE };
+
+int valid_name(const char *name, size_t max);
+Document *get_document(const char *name, int mode, const char **err);
+void join_document(Client *c, Document *d);
+void open_command(Client *c, const char *name, int mode);
+
+/* ---------- edits.c: changing a document ---------- */
+
+void edit_command(Client *c, int type, char *args, const char *usage, long base_rev);
+void undo_redo_command(Client *c, int is_undo);
+/* Tell the room about a change as it was stored. Caller holds d->lock. */
+void announce(Document *d, Client *by, long rev, int type, int pos,
+              const char *old_text, const char *new_text);
+
+/* ---------- users.c: names, passwords, sessions, cursors ---------- */
+
+void login_command(Client *c, char *args);
+void register_command(Client *c, const char *password);
+void passwd_command(Client *c, char *args);
+void session_command(Client *c, const char *id);
+void resume_command(Client *c);
+void who_command(Client *c);
+void cursor_command(Client *c, char *args);
+
+/* ---------- versions.c: saved versions ---------- */
+
+void snapshot_command(Client *c, const char *label);
+void diff_command(Client *c, char *args);
+void restore_command(Client *c, char *args);
+
+/* ---------- commands.c: reading commands ---------- */
+
+void handle_command(Client *c, char *line);
+char *match_cmd(char *line, const char *cmd);
+int parse_pos(char **p, int *pos);
+int parse_edit_pos(char **p, int *pos);
 
 #endif

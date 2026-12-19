@@ -1,7 +1,7 @@
 /*
  * Fuzz test of doc_sync.c, the editor's local copy.
  *
- * A simulated server (same rules as server.c: ot_transform_op over the edits
+ * A simulated server (same rules as edits.c: ot_transform_op over the edits
  * since the client's revision, ACK to the sender, APPLY to everyone else) and
  * NC clients using the real doc_sync. Clients type, delete characters, split
  * and join lines, and insert, delete and replace lines, mostly on the same
@@ -148,7 +148,7 @@ static void s_send_doc(int c, int opened) {
     for (int i = 0; i < Sn; i++) qpush(&s2c[c], S[i]);
 }
 
-/* "@rev OP line [col] [text]" from client c, handled like server.c does. */
+/* "@rev OP line [col] [text]" from client c, handled like edits.c does. */
 static void s_process(int c) {
     char *m = qpop(&c2s[c]);
     if (!m) return;

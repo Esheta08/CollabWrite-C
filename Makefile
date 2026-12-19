@@ -11,8 +11,11 @@ HEADERS = $(wildcard $(SRC)/*.h)
 
 all: server client editor
 
-server: $(COMMON) $(SRC)/storage.c $(SRC)/server.c build/password.o $(HEADERS)
-	$(CC) $(CFLAGS) $(COMMON) $(SRC)/storage.c $(SRC)/server.c build/password.o -o $@ $(LDLIBS)
+SERVER_SRC = $(SRC)/server.c $(SRC)/commands.c $(SRC)/clients.c $(SRC)/documents.c $(SRC)/edits.c \
+             $(SRC)/users.c $(SRC)/versions.c $(SRC)/dictionary.c $(SRC)/storage.c
+
+server: $(COMMON) $(SERVER_SRC) build/password.o $(HEADERS)
+	$(CC) $(CFLAGS) $(COMMON) $(SERVER_SRC) build/password.o -o $@ $(LDLIBS)
 
 # Password hashing is slow on purpose, but should cost the server no more than
 # it costs someone guessing: optimise it, also in debug and sanitizer builds.

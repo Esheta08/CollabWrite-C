@@ -1,0 +1,114 @@
+/* The open documents, and moving clients between them. */
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "server.h"
+#include "storage.h"
+
+static Document *g_docs = NULL;
+static pthread_mutex_t docs_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Document and user names: 1..max letters, digits, '_', '-' or '.'. */
+int valid_name(const char *name, size_t max) {
+    size_t n = strlen(name);
+    if (n == 0 || n > max) return 0;
+    for (const char *p = name; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.') return 0;
+    return 1;
+}
+
+/* Find an open document, or load (and with DOC_CREATE / DOC_OPEN_OR_CREATE,
+ * create) it from storage. On failure returns NULL and sets *err. */
+Document *get_document(const char *name, int mode, const char **err) {
+    pthread_mutex_lock(&docs_mutex);
+    Document *d;
+    for (d = g_docs; d; d = d->next)
+        if (strcmp(d->name, name) == 0) break;
+    if (d) {
+        if (mode == DOC_CREATE) {
+            *err = "document already exists";
+            d = NULL;
+        }
+        pthread_mutex_unlock(&docs_mutex);
+        return d;
+    }
+
+    int id = storage_find_doc(name);
+    if (id > 0 && mode == DOC_CREATE) {
+        *err = "document already exists";
+    } else if (id == 0 && mode == DOC_OPEN) {
+        *err = "no such document (use NEW to create it)";
+    } else if (id < 0) {
+        *err = "storage error";
+    } else {
+        if (id == 0) id = storage_create_doc(name);
+        if (id <= 0) {
+            *err = (id == 0) ? "document already exists" : "storage error";
+        } else if ((d = calloc(1, sizeof(Document))) == NULL ||
+                   (d->recent = calloc(OT_WINDOW, sizeof(OpRecord))) == NULL) {
+            free(d);
+            d = NULL;
+            *err = "out of memory";
+        } else {
+            d->id = id;
+            snprintf(d->name, sizeof(d->name), "%s", name);
+            d->buf = createBuffer();
+            pthread_mutex_init(&d->lock, NULL);
+            if (storage_load_doc(id, d->buf, &d->rev) < 0) {
+                freeBuffer(d->buf);
+                pthread_mutex_destroy(&d->lock);
+                free(d->recent);
+                free(d);
+                d = NULL;
+                *err = "storage error";
+            } else {
+                d->load_rev = d->rev;
+                d->next = g_docs;
+                g_docs = d;
+                printf("[SERVER] Loaded document '%s' (%d lines, rev %ld)\n",
+                       d->name, d->buf->line_count, d->rev);
+                fflush(stdout);
+            }
+        }
+    }
+    pthread_mutex_unlock(&docs_mutex);
+    return d;
+}
+
+/* Move the client into document d and send it the full text. The text is
+ * captured and sent while d->lock is held, so the client then receives every
+ * later edit as an APPLY message exactly once: none missed, none doubled. */
+void join_document(Client *c, Document *d) {
+    Document *old = c->doc;
+    pthread_mutex_lock(&d->lock);
+    char *text = buffer_to_string(d->buf);
+    pthread_mutex_lock(&clients_mutex);
+    c->doc = d;
+    c->cursor = 0;
+    pthread_mutex_unlock(&clients_mutex);
+    replyf(c, "OPENED %s rev %ld\nDOC %d rev %ld\n%s",
+           d->name, d->rev, d->buf->line_count, d->rev, text ? text : "");
+    if (old != d) broadcast_docf(d, c, "JOIN %s\n", c->user);
+    pthread_mutex_unlock(&d->lock);
+    free(text);
+
+    if (old && old != d) broadcast_docf(old, NULL, "LEAVE %s\n", c->user);
+}
+
+/* OPEN, NEW */
+void open_command(Client *c, const char *name, int mode) {
+    if (!valid_name(name, DOC_NAME_MAX)) {
+        replyf(c, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
+        return;
+    }
+    const char *err = "error";
+    Document *d = get_document(name, mode, &err);
+    if (!d) {
+        replyf(c, "ERR %s\n", err);
+        return;
+    }
+    join_document(c, d);
+}
