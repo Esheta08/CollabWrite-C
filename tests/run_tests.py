@@ -19,12 +19,18 @@ TIME_LIMIT = int(os.environ.get("TEST_TIME_LIMIT", "600"))
 PORT = 12345
 
 
-def port_in_use():
-    try:
-        socket.create_connection(("127.0.0.1", PORT), timeout=0.5).close()
-        return True
-    except OSError:
-        return False
+def port_in_use(wait=0):
+    """Whether something listens on PORT, after waiting up to `wait` seconds for
+    it to go (a server just killed with its test can take a moment to exit)."""
+    end = time.time() + wait
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=0.5).close()
+        except OSError:
+            return False
+        if time.time() >= end:
+            return True
+        time.sleep(0.2)
 
 
 def run(cmd, env):
@@ -83,12 +89,20 @@ def main():
             results.append((name,) + run([os.path.join(HELPERS, name)], env))
             print(f"{'PASS' if results[-1][1] else 'FAIL'}  {name:18} {results[-1][3]:6.1f} s", flush=True)
 
+    if any(wanted(n) for n in INTEGRATION) and port_in_use():
+        print(f"Port {PORT} is in use (a server left running?). Stop it and try again.")
+        return 2
+
     for name in INTEGRATION:
         if not wanted(name):
             continue
-        if port_in_use():
-            print(f"Port {PORT} is in use (a server left running?). Stop it and try again.")
-            return 2
+        if port_in_use(wait=15):
+            # Left behind by the previous test: report what ran so far rather
+            # than hide its failure.
+            out = f"Port {PORT} was still in use after the previous test; stopped here."
+            print(out, flush=True)
+            results.append((name, False, out, 0.0))
+            break
         with tempfile.TemporaryDirectory(prefix=f"collabwrite-{name}-") as tmp:
             results.append((name,) + run([sys.executable, f"tests/integration/{name}.py", tmp], env))
         print(f"{'PASS' if results[-1][1] else 'FAIL'}  {name:18} {results[-1][3]:6.1f} s", flush=True)

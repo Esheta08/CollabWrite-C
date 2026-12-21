@@ -13,6 +13,9 @@ def rmdb(p):
         if os.path.exists(f): os.remove(f)
 rmdb(DB); shutil.copy("SourceCode/words.txt", SP+"/dict.txt")
 srv=None; logs=[]
+import atexit
+srv=None
+atexit.register(lambda: srv and srv.poll() is None and srv.kill())   # if a check raises
 def start(db=DB):
     global srv
     srv=subprocess.Popen([SERVER,"-d",db,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -135,16 +138,19 @@ check("restore the auto-saved text", get(a)==before and rep.text()==before, (get
 drain(b)
 
 # randomized: many edits/snapshots/restores; replica, memory and DB always agree
-random.seed(3); nvers=int(cmd(a,"VERSIONS").split()[1])
+# Each step sends its command and VERSIONS together and waits for both replies:
+# sending the command alone left its reply to turn up in front of the next one's
+# on a slow machine.
+def versions_count(r): return int(_re.search(r"^VERSIONS (\d+)$", r, _re.M).group(1))
+random.seed(3); nvers=versions_count(cmd(a,"VERSIONS"))
 for i in range(300):
     n=int(get(a).split()[1]); x=random.random()
-    if x<.45: a.sendall(f"INS {random.randint(0,n)} r{random.randint(0,9)}\n".encode())
-    elif x<.6 and n: a.sendall(f"DEL {random.randint(0,n-1)}\n".encode())
-    elif x<.7 and n: a.sendall(f"UPD {random.randint(0,n-1)} u{random.randint(0,9)}\n".encode())
-    elif x<.8: a.sendall(b"SNAP\n"); nvers+=1
-    else:
-        a.sendall(f"RESTORE v{random.randint(1,nvers)}\n".encode())
-    nvers=int(cmd(a,"VERSIONS").split()[1])
+    if x<.45: op=f"INS {random.randint(0,n)} r{random.randint(0,9)}"
+    elif x<.6 and n: op=f"DEL {random.randint(0,n-1)}"
+    elif x<.7 and n: op=f"UPD {random.randint(0,n-1)} u{random.randint(0,9)}"
+    elif x<.8: op="SNAP"
+    else: op=f"RESTORE v{random.randint(1,nvers)}"
+    nvers=versions_count(cmd(a, op+"\nVERSIONS"))
 rep.pump(1)
 mem=get(a)
 check("300 random ops incl. restores: replica == memory == DB", rep.text()==mem==db_text("default"), (rep.text()[:150], mem[:150], db_text("default")[:150]))
