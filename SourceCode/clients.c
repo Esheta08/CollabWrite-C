@@ -141,7 +141,7 @@ void broadcast_doc(Document *d, const char *msg, Client *except) {
     pthread_mutex_lock(&clients_mutex);
     for (Client *c = clients; c; c = c->next) {
         /* A failed send means that client went away; its own thread cleans it up. */
-        if (c->doc == d && c != except) client_send(c, msg, len);
+        if (c->doc == d && c != except && c->access > 0) client_send(c, msg, len);
     }
     pthread_mutex_unlock(&clients_mutex);
 }

@@ -152,6 +152,13 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
         return;
     }
 
+    if (!may(c, ACCESS_EDIT)) {
+        if (base_rev >= 0) replyf(c, "CONFLICT dropped %s %s @%ld: you can't edit this document\n", what, where, base_rev);
+        else require_access(c, ACCESS_EDIT);
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
+
     /* An @rev edit that is not applied always gets a "CONFLICT dropped" reply
      * (never a plain ERR), sent under the lock so it reaches the client in
      * order with the APPLY messages around it. */
@@ -256,6 +263,7 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
         case JOIN_OP:   joinLines(d->buf, pos); break;
     }
     announce_op(d, c, rev, &op, type == CHAR_INSERT_OP ? args : new_text, base_rev >= 0);
+    int open_to_all = d->everyone >= ACCESS_READ;
     pthread_mutex_unlock(&d->lock);
 
     if (overwrote[0])
@@ -263,8 +271,9 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
                pos, base_rev, overwrote, overwrote_rev);
     /* Learn words only from whole lines: a CINS is usually part of a word
      * still being typed, and would put fragments into the dictionary.
-     * SPLIT and JOIN only move text that is already there. */
-    if (type == INSERT_OP || type == UPDATE_OP) learn_words(new_text);
+     * SPLIT and JOIN only move text that is already there. Words of a private
+     * document stay there: suggestions are shown to everyone. */
+    if (open_to_all && (type == INSERT_OP || type == UPDATE_OP)) learn_words(new_text);
     free(spliced);
 }
 
@@ -272,7 +281,7 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
 void undo_redo_command(Client *c, int is_undo) {
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
-    if (c->replaced) {
+    if (c->replaced || !require_access(c, ACCESS_EDIT)) {
         pthread_mutex_unlock(&d->lock);
         return;
     }

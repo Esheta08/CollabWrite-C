@@ -39,7 +39,7 @@ and split/join edits, checked against line and character identities, plus a chec
 server's and the clients' rules give the same text for every pair of edits) and the editor's
 sync module (random interleavings of four editors and a simulated server, also with connections
 being cut, which must all end with the same text and every typed character exactly once). `tests/integration` holds Python scripts that start a real server on port 12345 with
-a database in a temporary folder: documents and storage, users and presence, passwords, versions, revisions
+a database in a temporary folder: documents and storage, users and presence, passwords, owners and sharing, versions, revisions
 and conflicts, a client that stops reading, sync bots editing at once (including four typing into
 one line, and four typing, pressing Enter and joining lines in one document, where no keystroke
 may be lost), bots and the editor losing their connections while the server is killed and
@@ -126,9 +126,25 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
   editor and the client ask for it without showing it. `PASSWD` changes it. Names that nobody has
   registered stay free for anyone. After 5 wrong passwords the server closes the connection.
 - Only a salted, slow hash of each password is stored (PBKDF2-HMAC-SHA256, 600,000 rounds). If
-  someone forgets theirs, `./server [-d collabwrite.db] -r <user>` removes it, also while the
-  server is running; the name is then free for anyone to log in as and register again.
+  someone forgets theirs, `./server [-d collabwrite.db] -r <user>` sets a new random one and
+  prints it, also while the server is running; they can then change it with `PASSWD`.
 - `BLAME` shows who last changed each line and when.
+
+## Owners and sharing
+
+- A document created by someone who logged in with a password is theirs, and private: at first
+  only they can open it. Documents created by anyone else are open to everyone, as are those made
+  before this feature existed, and `default` always is.
+- The owner decides who else gets in: `SHARE bob edit`, `SHARE bob read`, `SHARE bob none`, or
+  `SHARE everyone read`. Someone with both a personal and an `everyone` share has the better of the two.
+  You can only share with names that have a password, since anyone can use the others.
+- `SHARES` shows who may do what. `LIST` leaves out documents you can't open.
+- `CLAIM` makes you the owner of a document that has none. The first to ask gets it, and others can
+  still edit it until you change that with `SHARE everyone none`.
+- Changes apply at once, also to people who have the document open: no edit of theirs is accepted
+  after it. The editor shows "READ ONLY" or "NO ACCESS". If it still had unsent changes, it
+  saves your copy as `<document>.unsent-1.txt` in the current folder.
+- New words from documents that not everyone can read are not added to the shared suggestions.
 
 ## Versions
 
@@ -249,6 +265,9 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `LOGIN <name> [<password>]` | `WELCOME <name>`; others in the document get `RENAME <old> <new>`. For a protected name without its password: `ERR password needed for '<name>'` |
 | `REGISTER <password>` | `REGISTERED <name>`: protects your current name. 8-128 characters, no spaces |
 | `PASSWD <old> <new>` | `PASSWORD changed` |
+| `SHARE <user\|everyone> <none\|read\|edit>` | `SHARED <document> <user> <level>` (owner only). Clients in the document whose access changes get `ACCESS <none\|read\|edit> <document>`; after `none` they receive nothing more about it and must `OPEN` another |
+| `SHARES` | `SHARES <count>` then one `<user> <owner\|edit\|read\|none>` per line |
+| `CLAIM` | `CLAIMED <document>` and `ACCESS owner <document>` |
 | `SESSION <id>` | `SESSION ok`. Names this editor session (1-64 letters, digits, `_`, `-`, `.`; use a random one). Any older connection with the same id is closed, and its edits are no longer accepted |
 | `RESUME` | `RESUME <rev>`, then the document as for `GET`. `<rev>` is the revision of this session's last `@<rev>` edit in this document (0 if none), so a client that lost its connection can tell whether its last edit was applied. Also works after a server restart |
 | `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
@@ -288,7 +307,9 @@ Text that is not a command is not sent; the client shows completions for its las
   `HISTORY` log are saved).
 - `DIFF` refuses very large changes (over about 4 million line pairs after skipping the common
   beginning and end); `RESTORE` then replaces every line instead.
-- Passwords protect names, not documents: guests can still read and change everything.
+- A document can't be given to another owner, renamed or deleted.
+- Document names are not secret: opening a private one says `ERR no access`, not that it doesn't exist.
+- Whoever runs the server can read everything in its database.
 - Nothing is encrypted on the network, passwords included. Outside a trusted network, connect
   through something that is, such as an SSH tunnel (`ssh -L 12345:localhost:12345 <server>`, then
   connect to 127.0.0.1), and don't use a password you use elsewhere.

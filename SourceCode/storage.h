@@ -23,8 +23,25 @@ void storage_close(void);
 /* Returns the document id, 0 if no such document, -1 on error. */
 int storage_find_doc(const char *name);
 
-/* Returns the new document id, 0 if the name is taken, -1 on error. */
-int storage_create_doc(const char *name);
+/* Returns the new document id, 0 if the name is taken, -1 on error. With an
+ * owner, only they can open it at first; with NULL, everyone can edit it. */
+int storage_create_doc(const char *name, const char *owner);
+
+/* Who may do what with a document. */
+enum { ACCESS_NONE, ACCESS_READ, ACCESS_EDIT, ACCESS_OWNER };
+
+/* A document's owner ("" if none; at least 33 bytes) and what everyone may do. 0 or -1. */
+int storage_get_owner(int doc_id, char *owner, size_t size, int *everyone);
+/* Give an unowned document an owner. 0 or -1. */
+int storage_set_owner(int doc_id, const char *owner);
+int storage_set_everyone(int doc_id, int level);
+/* What this user was given personally: a level, or -1 on error. */
+int storage_get_share(int doc_id, const char *user);
+int storage_set_share(int doc_id, const char *user, int level);   /* ACCESS_NONE removes it */
+/* "SHARES <n>\n", then "<user> <owner|edit|read|none>\n" per line: the owner,
+ * everyone, and each user with a share. Caller frees. NULL on error. */
+char *storage_list_shares(int doc_id);
+const char *access_name(int level);
 
 /* Load the document's lines into tb (no undo history) and its revision into *rev.
  * Returns 0 on success, -1 on error. */
@@ -48,16 +65,15 @@ long storage_record_edit(int doc_id, const char *user, const char *session, cons
 /* Passwords that protect user names. */
 int storage_get_password(const char *user, PasswordHash *out);   /* 1 found, 0 none, -1 error */
 int storage_set_password(const char *user, const PasswordHash *pw);   /* add or replace; 0 or -1 */
-int storage_remove_password(const char *user);                   /* 1 removed, 0 none, -1 error */
 
 /* The revision made by the newest edit saved with this session, 0 if none, -1
  * on error. Saved together with the edit itself, so an editor that lost its
  * connection can find out for certain whether its last edit was applied. */
 long storage_last_session_rev(int doc_id, const char *session);
 
-/* "DOCS <n>\n" then one "<name> <lines> lines, rev <rev>\n" per document.
- * Caller frees. NULL on error. */
-char *storage_list_docs(void);
+/* "DOCS <n>\n" then one "<name> <lines> lines, rev <rev>[, owner <user>]\n" per
+ * document that this user (NULL: anyone) may open. Caller frees. NULL on error. */
+char *storage_list_docs(const char *user);
 
 /* "HISTORY <n>\n" then the newest `limit` operations, newest first. Caller frees. */
 char *storage_history(int doc_id, int limit);

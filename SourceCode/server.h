@@ -43,17 +43,20 @@ typedef struct {
     char user[USER_NAME_MAX + 1];
 } OpRecord;
 
-#define DEFAULT_DOC "default"
+#define DEFAULT_DOC "default"     /* where every connection starts; never owned */
+#define EVERYONE "everyone"       /* in SHARE; not allowed as a user name */
 
 /* An open document: its in-memory copy plus everything that belongs to it. */
 typedef struct Document {
     int id;                         /* row id in the documents table */
     char name[DOC_NAME_MAX + 1];
+    char owner[USER_NAME_MAX + 1];  /* "" if nobody's */
+    int everyone;                   /* what anyone may do (ACCESS_..., see storage.h) */
     TextBuffer *buf;
     long rev;                       /* revision number, +1 per change */
     long load_rev;                  /* rev when loaded; changes before it are not in recent */
     OpRecord *recent;               /* the change that made revision r is at recent[r % OT_WINDOW] */
-    pthread_mutex_t lock;           /* guards buf, rev and recent */
+    pthread_mutex_t lock;           /* guards owner, everyone, buf, rev and recent */
     struct Document *next;
 } Document;
 
@@ -85,6 +88,9 @@ typedef struct Client {
     char user[USER_NAME_MAX + 1];   /* display name, unique among connected clients;
                                        recorded as the author of this client's edits */
     Document *doc;                  /* document this client has open (its "room") */
+    int verified;                   /* this name has a password, and they gave it */
+    int access;                     /* what they may do with doc; changed holding both
+                                       doc->lock and clients_mutex (see access.c) */
     int cursor;                     /* line this client is on in its document */
     char session[SESSION_MAX + 1];  /* set by SESSION; "" if none */
     int wrong_passwords;            /* since the last right one */
@@ -137,9 +143,20 @@ void handle_autocorrect_request(Client *c, const char *word);
 enum { DOC_OPEN, DOC_CREATE, DOC_OPEN_OR_CREATE };
 
 int valid_name(const char *name, size_t max);
-Document *get_document(const char *name, int mode, const char **err);
+/* owner: whose it is if it has to be created; NULL for nobody's. */
+Document *get_document(const char *name, int mode, const char *owner, const char **err);
+/* Replies ERR and changes nothing if c may not read d. */
 void join_document(Client *c, Document *d);
 void open_command(Client *c, const char *name, int mode);
+
+/* ---------- access.c: who may read and change a document ---------- */
+
+int client_access(const Client *c, const Document *d);
+void refresh_access(Document *d);
+int may(const Client *c, int level);
+int require_access(Client *c, int level);
+void claim_command(Client *c);
+void share_command(Client *c, const char *args);
 
 /* ---------- edits.c: changing a document ---------- */
 

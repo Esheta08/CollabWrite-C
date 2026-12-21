@@ -189,17 +189,17 @@ check("v2 db: restore works (new 'restore' source allowed)", "RESTORED erin v1" 
 cmd(a,"SPLIT 0 2"); r=cmd(a,"HISTORY 1")
 check("v2 db: SPLIT works and is logged", get(a)=="DOC 3\nke\npt 0\nkept 1\n" and " erin edit SPLIT 0 at 2 (was: kept 0)" in r, (get(a), r))
 a.close(); out=stop()
-check("v2 db: migration logged", "Upgraded database schema from v2 to v6" in out, out)
+check("v2 db: migration logged", "Upgraded database schema from v2 to v7" in out, out)
 con=sqlite3.connect(OLD); v=con.execute("PRAGMA user_version").fetchone()[0]
 chk=con.execute("SELECT sql FROM sqlite_master WHERE name='operations'").fetchone()[0]; con.close()
-check("v2 db: now schema v6 with new CHECKs", v==6 and "'restore'" in chk and "'SPLIT','JOIN'" in chk and "session" in chk, (v,chk))
+check("v2 db: now schema v7 with new CHECKs", v==7 and "'restore'" in chk and "'SPLIT','JOIN'" in chk and "session" in chk, (v,chk))
 
 # upgrade from v4 (the same tables without operations.session)
-con=sqlite3.connect(OLD); con.executescript("DROP INDEX operations_session; ALTER TABLE operations DROP COLUMN session; PRAGMA user_version=4;")
+con=sqlite3.connect(OLD); con.executescript("DROP INDEX operations_session; ALTER TABLE operations DROP COLUMN session; ALTER TABLE documents DROP COLUMN owner; ALTER TABLE documents DROP COLUMN everyone; PRAGMA user_version=4;")
 before=con.execute("SELECT * FROM operations ORDER BY doc_id, rev").fetchall(); con.close()
 start(OLD); a=conn("erin"); r=cmd(a,"SESSION s1")+cmd(a,"@%d INS 0 new" % before[-1][1]); r2=cmd(a,"RESUME"); a.close(); out=stop()
 con=sqlite3.connect(OLD); rows=con.execute("SELECT * FROM operations ORDER BY doc_id, rev").fetchall(); con.close()
-check("v4 db: upgraded, history kept, sessions recorded", "Upgraded database schema from v4 to v6" in out and
+check("v4 db: upgraded, history kept, sessions recorded", "Upgraded database schema from v4 to v7" in out and
       [x[:-1] for x in rows[:-1]]==before and rows[-1][-1]=="s1" and r2.startswith("RESUME %d\n" % rows[-1][1]), (out[-300:],r,r2,rows[-2:]))
 
 all_logs="".join(logs)

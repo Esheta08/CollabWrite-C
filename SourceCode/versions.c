@@ -27,6 +27,10 @@ void snapshot_command(Client *c, const char *label) {
     }
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
+    if (!require_access(c, ACCESS_EDIT)) {
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
     char *text = buffer_to_string(d->buf);
     int vid = text ? storage_snapshot(d->id, c->user, label, text, d->rev) : -1;
     if (vid > 0)
@@ -115,6 +119,11 @@ void restore_command(Client *c, char *args) {
 
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
+    if (!require_access(c, ACCESS_EDIT)) {
+        pthread_mutex_unlock(&d->lock);
+        free(target);
+        return;
+    }
     char *current = buffer_to_string(d->buf);
     int n = 0, m = 0, count = 0;
     char **a = current ? split_lines(current, &n) : NULL;

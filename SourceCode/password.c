@@ -150,6 +150,19 @@ int password_make(const char *password, PasswordHash *out) {
     return 0;
 }
 
+int password_random(char out[PASSWORD_RANDOM_LEN + 1]) {
+    static const char letters[] = "abcdefghijkmnpqrstuvwxyz23456789";    /* 32, none alike */
+    unsigned char r[PASSWORD_RANDOM_LEN];
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, r, sizeof(r));
+    close(fd);
+    if (n != (ssize_t)sizeof(r)) return -1;
+    for (int i = 0; i < PASSWORD_RANDOM_LEN; i++) out[i] = letters[r[i] % 32];
+    out[PASSWORD_RANDOM_LEN] = '\0';
+    return 0;
+}
+
 int password_check(const char *password, const PasswordHash *stored) {
     unsigned char h[PASSWORD_HASH_LEN];
     pbkdf2_sha256(password, strlen(password), stored->salt, sizeof(stored->salt), stored->iterations, h);

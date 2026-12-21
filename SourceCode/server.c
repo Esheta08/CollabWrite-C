@@ -39,7 +39,7 @@ static void *client_thread(void *arg) {
 
     /* Everyone starts in the default document. */
     const char *err = "error";
-    Document *d = get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, &err);
+    Document *d = get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, NULL, &err);
     if (!d) {
         replyf(c, "ERR %s\n", err);
         remove_client(c);
@@ -79,9 +79,9 @@ static void *client_thread(void *arg) {
     }
 
     pthread_mutex_lock(&clients_mutex);
-    int replaced = c->replaced;         /* then the room has been told already */
+    int told = c->replaced || c->access == ACCESS_NONE;    /* the room knows already */
     pthread_mutex_unlock(&clients_mutex);
-    if (!replaced) broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
+    if (!told) broadcast_docf(c->doc, c, "LEAVE %s\n", c->user);
     remove_client(c);
     finish_client(c, 1);
     return NULL;
@@ -94,7 +94,7 @@ static void on_signal(int sig) {
 
 static void usage(const char *prog) {
     fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db]\n"
-                    "       %s [-d collabwrite.db] -r <user>   remove a forgotten password and exit\n",
+                    "       %s [-d collabwrite.db] -r <user>   replace a forgotten password and exit\n",
             prog, prog);
     exit(2);
 }
@@ -130,16 +130,23 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (reset_user) {
-        int rc = storage_remove_password(reset_user);
+        /* Not just removed: whoever registered the name next would get
+         * everything that is shared with or belongs to it. */
+        PasswordHash pw;
+        char new_password[PASSWORD_RANDOM_LEN + 1];
+        int found = storage_get_password(reset_user, &pw);
+        int ok = found == 1 && password_random(new_password) == 0 && password_make(new_password, &pw) == 0 &&
+                 storage_set_password(reset_user, &pw) == 0;
         storage_close();
-        if (rc > 0) printf("Removed the password of '%s'.\n", reset_user);
-        else if (rc == 0) fprintf(stderr, "'%s' has no password.\n", reset_user);
-        return rc > 0 ? 0 : 1;
+        if (ok) printf("New password for '%s': %s\nThey can change it with PASSWD.\n", reset_user, new_password);
+        else if (found == 0) fprintf(stderr, "'%s' has no password.\n", reset_user);
+        else fprintf(stderr, "Could not change the password of '%s'.\n", reset_user);
+        return ok ? 0 : 1;
     }
     printf("[SERVER] Using database %s\n", g_db_path);
 
     const char *err = "error";
-    if (!get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, &err)) {
+    if (!get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, NULL, &err)) {
         fprintf(stderr, "[SERVER] Could not load document '%s': %s\n", DEFAULT_DOC, err);
         return 1;
     }

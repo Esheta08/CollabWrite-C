@@ -40,6 +40,10 @@ void login_command(Client *c, char *args) {
         replyf(c, "ERR user names are 1-%d letters, digits, '_', '-' or '.'\n", USER_NAME_MAX);
         return;
     }
+    if (strcmp(name, EVERYONE) == 0) {
+        replyf(c, "ERR '%s' can't be a user name\n", name);
+        return;
+    }
     if (strcmp(name, c->user) == 0) {       /* already us: nothing to prove */
         replyf(c, "WELCOME %s\n", c->user);
         return;
@@ -71,6 +75,7 @@ void login_command(Client *c, char *args) {
     if (!err) {
         snprintf(old, sizeof(old), "%s", c->user);
         snprintf(c->user, sizeof(c->user), "%s", name);
+        c->verified = has_password;
     }
     pthread_mutex_unlock(&clients_mutex);
     if (err) {
@@ -78,7 +83,11 @@ void login_command(Client *c, char *args) {
         return;
     }
     replyf(c, "WELCOME %s\n", c->user);
-    broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
+    if (may(c, ACCESS_READ)) broadcast_docf(c->doc, c, "RENAME %s %s\n", old, c->user);
+    /* The new name may have more, or less, access to the open document. */
+    pthread_mutex_lock(&c->doc->lock);
+    refresh_access(c->doc);
+    pthread_mutex_unlock(&c->doc->lock);
 }
 
 /* REGISTER <password>: from now on, LOGIN as our current name needs it. */
@@ -95,8 +104,12 @@ void register_command(Client *c, const char *password) {
         replyf(c, "ERR passwords are %d-%d characters without spaces\n", PASSWORD_MIN, PASSWORD_MAX);
     else if (has_password < 0 || password_make(password, &pw) < 0 || storage_set_password(c->user, &pw) < 0)
         replyf(c, "ERR storage error\n");
-    else
+    else {
+        pthread_mutex_lock(&clients_mutex);
+        c->verified = 1;
+        pthread_mutex_unlock(&clients_mutex);
         replyf(c, "REGISTERED %s\n", c->user);
+    }
 }
 
 /* PASSWD <old> <new> */
@@ -143,7 +156,7 @@ static void replace_old_connections(Client *c) {
         for (Client *o = clients; o; o = o->next) {
             if (o != c && !o->replaced && o->doc == d && strcmp(o->session, c->session) == 0) {
                 o->replaced = 1;
-                snprintf(gone, sizeof(gone), "%s", o->user);
+                if (o->access > ACCESS_NONE) snprintf(gone, sizeof(gone), "%s", o->user);
                 shutdown(o->sock, SHUT_RDWR);     /* its own thread cleans up */
                 break;
             }
@@ -177,6 +190,10 @@ void resume_command(Client *c) {
     }
     Document *d = c->doc;
     pthread_mutex_lock(&d->lock);
+    if (!require_access(c, ACCESS_READ)) {
+        pthread_mutex_unlock(&d->lock);
+        return;
+    }
     long last = storage_last_session_rev(d->id, c->session);
     char *text = last >= 0 ? buffer_to_string(d->buf) : NULL;
     if (last < 0) replyf(c, "ERR storage error\n");
@@ -191,12 +208,12 @@ void who_command(Client *c) {
     int count = 0;
     pthread_mutex_lock(&clients_mutex);
     for (Client *o = clients; o; o = o->next)
-        if (o->doc == c->doc && !o->replaced) cap += strlen(o->user) + 32;
+        if (o->doc == c->doc && !o->replaced && o->access > ACCESS_NONE) cap += strlen(o->user) + 32;
     char *rows = malloc(cap);
     if (rows) {
         rows[0] = '\0';
         for (Client *o = clients; o; o = o->next) {
-            if (o->doc != c->doc || o->replaced) continue;
+            if (o->doc != c->doc || o->replaced || o->access == ACCESS_NONE) continue;
             len += (size_t)snprintf(rows + len, cap - len, "%s line %d%s\n",
                                     o->user, o->cursor, o == c ? " (you)" : "");
             count++;

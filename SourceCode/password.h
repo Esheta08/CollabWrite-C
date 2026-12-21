@@ -30,6 +30,10 @@ int password_make(const char *password, PasswordHash *out);
 /* 1 if the password matches, 0 if not. As slow as password_make. */
 int password_check(const char *password, const PasswordHash *stored);
 
+/* A random password for someone who forgot theirs. 0, or -1 without random numbers. */
+#define PASSWORD_RANDOM_LEN 16
+int password_random(char out[PASSWORD_RANDOM_LEN + 1]);
+
 /* Overwrite memory that held a password; not optimised away. */
 void password_wipe(void *p, size_t len);
 

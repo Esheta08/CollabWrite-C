@@ -43,6 +43,10 @@ static DocSync doc;
 static char me[64] = "";
 static char docname[80] = "default";
 static const char *want_doc = NULL;    /* document named on the command line */
+static enum { NO_ACCESS, CAN_READ, CAN_EDIT, IS_OWNER } access_now = CAN_EDIT;
+static int open_after_login;           /* opening our document has to wait for the password */
+static int just_created;
+static int keep_status;                /* don't replace the message when the document loads */
 
 /* The connection. Editing goes on in every state; see doc_sync.h for how the
  * edits made meanwhile are merged. */
@@ -246,6 +250,7 @@ static void connection_lost(void) {
         sync_follow_cursor(&doc, &cy, &cx);
     }
     sync_disconnected(&doc);
+    open_after_login = keep_status = 0;
     inlen = 0;
     users_expect = ov_expect = nusers = 0;
     last_cursor_sent = -1;
@@ -294,6 +299,64 @@ static void check_connection(void) {
     else if (conn == OFFLINE && now >= retry_at) start_connecting();
     else if (conn == CONNECTING && now - attempt_started > 5) retry_later();
     else if (conn == RESUMING && now - last_heard > SILENCE_LIMIT) connection_lost();
+}
+
+/* The password prompt for logging in is open. */
+static int login_pending(void) { return prompting && asking == ASK_LOGIN; }
+
+/* We logged in, or decided not to: now open the document that had to wait. */
+static void open_waiting_document(void) {
+    if (!open_after_login) return;
+    open_after_login = 0;
+    send_line("OPEN %s", want_doc ? want_doc : docname);
+}
+
+/* Our copy of the document, with the changes the server won't take, in a new
+ * file that only we can read. Returns 0, or -1. */
+static int save_copy(char *path, size_t size) {
+    int fd = -1;
+    for (int i = 1; fd < 0 && i < 1000; i++) {
+        snprintf(path, size, "%s.unsent-%d.txt", docname, i);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 && errno != EEXIST) return -1;
+    }
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    if (!f) return -1;
+    for (int i = 0; i < doc.n; i++) fprintf(f, "%s\n", doc.lines[i]);
+    int failed = ferror(f);
+    return fclose(f) == 0 && !failed ? 0 : -1;
+}
+
+/* The server won't accept our unsent changes any more. */
+static void discard_unsent(void) {
+    char path[128];
+    int saved = save_copy(path, sizeof(path)) == 0;
+    if (sync_discard(&doc)) send_line("GET");
+    if (saved) set_status("You can only read '%s' now. Your copy with the unsent changes is in %s", docname, path);
+    else set_status("You can only read '%s' now; your unsent changes were lost", docname);
+    keep_status = 1;
+}
+
+/* ACCESS <none|read|edit|owner> <document>: what we may do has changed, or
+ * this document has an owner (sent right after opening it). */
+static void access_changed(const char *level, const char *name) {
+    static const char *levels[] = { "none", "read", "edit", "owner" };
+    if (strcmp(name, docname) != 0) return;
+    for (int i = NO_ACCESS; i <= IS_OWNER; i++)
+        if (strcmp(level, levels[i]) == 0) access_now = i;
+    if (conn != ONLINE) return;        /* once the document is merged */
+    if (access_now == NO_ACCESS) {
+        nusers = 0;
+        set_status("You no longer have access to '%s'. Ctrl+P, OPEN <name> opens another.", name);
+    } else if (access_now == CAN_READ) {
+        if (sync_busy(&doc)) discard_unsent();
+        else set_status("You can only read '%s'", name);
+    } else if (just_created) {
+        set_status("'%s' is yours and private. Ctrl+P, SHARE <user> <read|edit> lets others in.", name);
+    } else {
+        set_status(access_now == IS_OWNER ? "'%s' is yours" : "You can edit '%s'", name);
+    }
+    just_created = 0;
 }
 
 /* ---------- users and cursors ---------- */
@@ -352,8 +415,17 @@ static void request_suggestions(void) {
     }
 }
 
+static int can_edit(void) {
+    if (access_now < CAN_EDIT) {
+        set_status(access_now == CAN_READ ? "You can only read this document"
+                                          : "You no longer have access to this document");
+        return 0;
+    }
+    return sync_editable(&doc);
+}
+
 static void insert_text(const char *s) {
-    if (!sync_editable(&doc)) return;
+    if (!can_edit()) return;
     ensure_line();
     size_t len = strlen(line_at(cy)), add = strlen(s);
     if (len + add > MAX_LINE) {
@@ -386,7 +458,7 @@ static void accept_suggestion(void) {
 }
 
 static void key_enter(void) {
-    if (!sync_editable(&doc)) return;
+    if (!can_edit()) return;
     ensure_line();
     /* A split: others typing on this line keep their text, on its side of the break. */
     if (sync_split_line(&doc, cy, cx) < 0) return;
@@ -396,7 +468,7 @@ static void key_enter(void) {
 }
 
 static void key_backspace(void) {
-    if (!sync_editable(&doc) || doc.n == 0) return;
+    if (!can_edit() || doc.n == 0) return;
     const char *l = line_at(cy);
     if (cx > 0) {
         if (sync_delete_char(&doc, cy, cx - 1) == 0) cx--;
@@ -411,7 +483,7 @@ static void key_backspace(void) {
 }
 
 static void key_delete(void) {
-    if (!sync_editable(&doc) || doc.n == 0) return;
+    if (!can_edit() || doc.n == 0) return;
     const char *l = line_at(cy);
     int len = (int)strlen(l);
     if (cx < len) {
@@ -423,7 +495,7 @@ static void key_delete(void) {
 }
 
 static void key_kill_line(void) {
-    if (!sync_editable(&doc) || doc.n == 0) return;
+    if (!can_edit() || doc.n == 0) return;
     sync_local(&doc, DELETE_OP, cy, NULL);
     clamp_cursor();
 }
@@ -443,6 +515,7 @@ static void show_help(void) {
         "Ctrl+W         who is here and which line they are on",
         "Ctrl+P         type any server command, e.g. VERSIONS, DIFF 1,",
         "               or REGISTER to protect your name with a password,",
+        "               SHARE <user|everyone> <none|read|edit>, SHARES, CLAIM,",
         "               RESTORE 2, HISTORY 20, BLAME, OPEN notes, LIST",
         "Ctrl+G         this help",
         "Ctrl+Q         quit",
@@ -459,7 +532,7 @@ static int multiline_count(const char *line) {
     char tag[16];
     if (sscanf(line, "%15s %d", tag, &n) == 2 &&
         (!strcmp(tag, "DOCS") || !strcmp(tag, "HISTORY") || !strcmp(tag, "BLAME") ||
-         !strcmp(tag, "VERSIONS") || !strcmp(tag, "DOC")))
+         !strcmp(tag, "VERSIONS") || !strcmp(tag, "SHARES") || !strcmp(tag, "DOC")))
         return n;
     if (strncmp(line, "DIFF ", 5) == 0) {
         const char *plus = strstr(line, " +");
@@ -494,6 +567,14 @@ static void handle_server_line(char *raw) {
                 conn = ONLINE;
                 retry_delay = 1;
                 send_line("WHO");
+                if (access_now < CAN_EDIT && sync_busy(&doc)) {
+                    discard_unsent();
+                    return;
+                }
+            }
+            if (keep_status) {
+                keep_status = 0;
+                return;
             }
             if (ev.dropped) {
                 set_status("Document reloaded; %d unsent change(s) could not be merged", ev.dropped);
@@ -528,11 +609,18 @@ static void handle_server_line(char *raw) {
             break;
     }
 
-    char a[64], b[64];
+    char a[64], b[64], name[80];
     int n;
-    if (sscanf(line, "WELCOME %63s", a) == 1) {
+    int missing = strncmp(line, "ERR no such document", 20) == 0;
+    int refused = strncmp(line, "ERR no access to '", 18) == 0;
+    if ((missing || refused) && login_pending() && (want_doc || conn == RESUMING)) {
+        open_after_login = 1;          /* not as a guest: it may be ours, or become ours */
+    } else if (sscanf(line, "WELCOME %63s", a) == 1) {
         snprintf(me, sizeof(me), "%s", a);
         password_accepted(a);
+        if (strcmp(a, ask_name) == 0) open_waiting_document();
+    } else if (sscanf(line, "ACCESS %63s %79s", a, name) == 2) {
+        access_changed(a, name);
     } else if (sscanf(line, "REGISTERED %63s", a) == 1) {
         password_accepted(a);
         set_status("The name %s is now protected by your password", a);
@@ -555,19 +643,23 @@ static void handle_server_line(char *raw) {
         /* expected */
     } else if (conn == RESUMING && strncmp(line, "OPENED ", 7) == 0) {
         /* Our document again (or the one everybody starts in). */
-        char name[80];
         const char *ours = want_doc ? want_doc : docname;
         if (sscanf(line, "OPENED %79s", name) == 1 && strcmp(name, ours) == 0 && !resume_sent) {
             send_line("RESUME");
             resume_sent = 1;
             snprintf(docname, sizeof(docname), "%s", name);
             want_doc = NULL;
+            access_now = CAN_EDIT;     /* unless ACCESS follows */
         }
-    } else if (conn == RESUMING && !want_doc && strncmp(line, "ERR no such document", 20) == 0) {
+    } else if (conn == RESUMING && refused) {
+        conn_failed = 1;
+        set_status("No access to '%s'; your copy is kept here", want_doc ? want_doc : docname);
+    } else if (conn == RESUMING && !want_doc && missing) {
         conn_failed = 1;
         set_status("'%s' is no longer on the server; your copy is kept here", docname);
     } else if (sscanf(line, "OPENED %79s", docname) == 1) {
         if (want_doc && strcmp(docname, want_doc) == 0) want_doc = NULL;
+        access_now = CAN_EDIT;         /* unless ACCESS follows */
         nusers = 0;
         send_line("WHO");
     } else if (sscanf(line, "JOIN %63s", a) == 1) {
@@ -595,8 +687,10 @@ static void handle_server_line(char *raw) {
         ov_begin(line, n);
     } else {
         set_status("%s", line);                /* SNAPSHOT, RESTORED, CONFLICT, ERR, ... */
-        if (strncmp(line, "ERR no such document", 20) == 0 && want_doc) {
+        if (refused && want_doc) want_doc = NULL;     /* stay where we are */
+        if (missing && want_doc) {
             send_line("NEW %s", want_doc);     /* first time: create it */
+            just_created = 1;
         }
     }
 }
@@ -650,6 +744,7 @@ static void draw(void) {
     char state[64];
     int unsent = doc.npending + (doc.has_inflight ? 1 : 0);
     if (conn != ONLINE) snprintf(state, sizeof(state), "OFFLINE, %d unsent", unsent);
+    else if (access_now < CAN_EDIT) snprintf(state, sizeof(state), "%s", access_now == CAN_READ ? "READ ONLY" : "NO ACCESS");
     else snprintf(state, sizeof(state), "%s", !sync_editable(&doc) ? "loading"
                   : doc.load_next_doc ? "merging" : unsent ? "saving..." : "saved");
     snprintf(title, sizeof(title), " CollabWrite | %s | rev %ld | %s | you: %s%s%s",
@@ -814,7 +909,11 @@ static int handle_key(int ch) {
         } else if (ch == 27 || ch == CTRL('c')) {
             prompting = 0;
             password_wipe(prompt_buf, sizeof(prompt_buf));
-            if (asking == ASK_LOGIN) set_status("Not logged in as %s; you are %s", ask_name, me);
+            if (asking == ASK_LOGIN) {
+                set_status("Not logged in as %s; you are %s", ask_name, me);
+                login_name[0] = '\0';
+                open_waiting_document();
+            }
         } else if ((ch == KEY_BACKSPACE || ch == 127 || ch == 8) && prompt_len > 0) {
             prompt_buf[--prompt_len] = '\0';
         } else if (ch >= 32 && ch < 127 && prompt_len < (asking == ASK_COMMAND ? (int)sizeof(prompt_buf) - 1 : PASSWORD_MAX)) {
@@ -950,11 +1049,13 @@ int main(int argc, char **argv) {
     while (!quit) {
         check_connection();
         if (conn == ONLINE) send_edits();      /* the next, once the last is acknowledged */
-        if (conn == ONLINE && cy != last_cursor_sent && doc.loaded && !sync_busy(&doc) && doc.n > 0) {
+        if (conn == ONLINE && access_now != NO_ACCESS && cy != last_cursor_sent && doc.loaded && !sync_busy(&doc) && doc.n > 0) {
             send_line("CURSOR %d", cy);
             last_cursor_sent = cy;
         }
-        if (conn == ONLINE && time(NULL) - last_who >= 5) {          /* refresh everyone's cursor */
+        /* Refresh everyone's cursor; also keeps the connection alive while
+         * opening our document waits for the password. */
+        if (((conn == ONLINE && access_now != NO_ACCESS) || (conn == RESUMING && login_pending())) && time(NULL) - last_who >= 5) {
             send_line("WHO");
             last_who = time(NULL);
         }

@@ -11,8 +11,8 @@
 /* 1: initial; 2: lines.author, lines.updated_at;
  * 3: versions table, documents.current_vid, 'restore' operations;
  * 4: 'SPLIT' and 'JOIN' operations; 5: operations.session;
- * 6: accounts table */
-#define SCHEMA_VERSION 6
+ * 6: accounts table; 7: documents.owner, documents.everyone, shares table */
+#define SCHEMA_VERSION 7
 
 /* The operations log: one row per change, numbered per document. */
 #define OPERATIONS_COLUMNS \
@@ -38,7 +38,9 @@ static const char *SCHEMA =
     "  name       TEXT UNIQUE NOT NULL,"
     "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
     "  head_rev   INTEGER NOT NULL DEFAULT 0,"
-    "  current_vid INTEGER"           /* version last saved or restored: parent of the next SNAP */
+    "  current_vid INTEGER,"          /* version last saved or restored: parent of the next SNAP */
+    "  owner      TEXT,"              /* NULL: nobody's, everyone may edit */
+    "  everyone   INTEGER NOT NULL DEFAULT 2"   /* ACCESS_...: what anyone may do */
     ");"
     /* Current text of every document, one row per line. */
     "CREATE TABLE IF NOT EXISTS lines ("
@@ -66,6 +68,13 @@ static const char *SCHEMA =
     "  content    TEXT NOT NULL,"
     "  PRIMARY KEY (doc_id, vid)"
     ");"
+    /* What owners allow particular users (ACCESS_READ or ACCESS_EDIT). */
+    "CREATE TABLE IF NOT EXISTS shares ("
+    "  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
+    "  user   TEXT NOT NULL,"
+    "  level  INTEGER NOT NULL,"
+    "  PRIMARY KEY (doc_id, user)"
+    ");"
     /* User names protected by a password (see password.h). */
     "CREATE TABLE IF NOT EXISTS accounts ("
     "  name       TEXT PRIMARY KEY NOT NULL,"
@@ -81,13 +90,14 @@ enum {
     ST_SHIFT, ST_UNFLIP, ST_INSERT_LINE, ST_DELETE_LINE, ST_UPDATE_LINE,
     ST_BUMP_REV, ST_INSERT_OP, ST_LIST_DOCS, ST_HISTORY, ST_BLAME,
     ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
-    ST_LAST_SESSION_REV, ST_GET_PASSWORD, ST_SET_PASSWORD, ST_REMOVE_PASSWORD,
+    ST_LAST_SESSION_REV, ST_GET_PASSWORD, ST_SET_PASSWORD,
+    ST_GET_OWNER, ST_SET_OWNER, ST_SET_EVERYONE, ST_GET_SHARE, ST_SET_SHARE, ST_REMOVE_SHARE, ST_LIST_SHARES,
     ST_COUNT
 };
 
 static const char *SQL[ST_COUNT] = {
     [ST_FIND_DOC]    = "SELECT id FROM documents WHERE name = ?1",
-    [ST_CREATE_DOC]  = "INSERT INTO documents(name) VALUES (?1)",
+    [ST_CREATE_DOC]  = "INSERT INTO documents(name, owner, everyone) VALUES (?1, ?2, ?3)",
     [ST_DOC_REV]     = "SELECT head_rev FROM documents WHERE id = ?1",
     [ST_LOAD_LINES]  = "SELECT text FROM lines WHERE doc_id = ?1 ORDER BY line_no",
     /* Line numbers are part of the primary key, so shifting them in place
@@ -111,10 +121,22 @@ static const char *SQL[ST_COUNT] = {
     [ST_SET_PASSWORD] = "INSERT INTO accounts(name, salt, hash, iterations) VALUES (?1, ?2, ?3, ?4)"
                        " ON CONFLICT(name) DO UPDATE SET salt = excluded.salt, hash = excluded.hash,"
                        " iterations = excluded.iterations",
-    [ST_REMOVE_PASSWORD] = "DELETE FROM accounts WHERE name = ?1",
+    [ST_GET_OWNER]   = "SELECT COALESCE(owner, ''), everyone FROM documents WHERE id = ?1",
+    [ST_SET_OWNER]   = "UPDATE documents SET owner = ?2 WHERE id = ?1 AND owner IS NULL",
+    [ST_SET_EVERYONE] = "UPDATE documents SET everyone = ?2 WHERE id = ?1",
+    [ST_GET_SHARE]   = "SELECT level FROM shares WHERE doc_id = ?1 AND user = ?2",
+    [ST_SET_SHARE]   = "INSERT OR REPLACE INTO shares(doc_id, user, level) VALUES (?1, ?2, ?3)",
+    [ST_REMOVE_SHARE] = "DELETE FROM shares WHERE doc_id = ?1 AND user = ?2",
+    [ST_LIST_SHARES] = "SELECT 0, owner, 3 FROM documents WHERE id = ?1 AND owner IS NOT NULL"
+                       " UNION ALL SELECT 1, 'everyone', everyone FROM documents WHERE id = ?1"
+                       " UNION ALL SELECT 2, user, level FROM shares WHERE doc_id = ?1"
+                       " ORDER BY 1, 2",
     [ST_LIST_DOCS]   = "SELECT d.name, d.head_rev,"
-                       " (SELECT COUNT(*) FROM lines l WHERE l.doc_id = d.id)"
-                       " FROM documents d ORDER BY d.name",
+                       " (SELECT COUNT(*) FROM lines l WHERE l.doc_id = d.id), d.owner"
+                       " FROM documents d"
+                       " WHERE d.everyone > 0 OR d.owner = ?1 OR EXISTS"
+                       "  (SELECT 1 FROM shares s WHERE s.doc_id = d.id AND s.user = ?1)"
+                       " ORDER BY d.name",
     [ST_HISTORY]     = "SELECT rev, datetime(ts, 'unixepoch', 'localtime'), user, source,"
                        " type, position, old_text, new_text"
                        " FROM operations WHERE doc_id = ?1 ORDER BY rev DESC LIMIT ?2",
@@ -213,6 +235,9 @@ static int migrate(void) {
                      exec("ALTER TABLE operations_new RENAME TO operations;") < 0;
         if (!failed && v == 4)
             failed = exec("ALTER TABLE operations ADD COLUMN session TEXT;") < 0;
+        if (!failed)           /* existing documents stay open to everyone */
+            failed = exec("ALTER TABLE documents ADD COLUMN owner TEXT;") < 0 ||
+                     exec("ALTER TABLE documents ADD COLUMN everyone INTEGER NOT NULL DEFAULT 2;") < 0;
         if (failed) {
             exec("ROLLBACK;");
             return -1;
@@ -295,12 +320,14 @@ int storage_find_doc(const char *name) {
     return id;
 }
 
-int storage_create_doc(const char *name) {
+int storage_create_doc(const char *name, const char *owner) {
     pthread_mutex_lock(&db_mutex);
     int id = -1;
     if (db) {
         sqlite3_stmt *s = prep(ST_CREATE_DOC);
         sqlite3_bind_text(s, 1, name, -1, SQLITE_TRANSIENT);
+        if (owner) sqlite3_bind_text(s, 2, owner, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(s, 3, owner ? ACCESS_NONE : ACCESS_EDIT);
         int rc = sqlite3_step(s);
         if (rc == SQLITE_DONE) id = (int)sqlite3_last_insert_rowid(db);
         else if ((rc & 0xff) == SQLITE_CONSTRAINT) id = 0;   /* name already taken */
@@ -508,17 +535,74 @@ int storage_set_password(const char *user, const PasswordHash *pw) {
     return rc;
 }
 
-int storage_remove_password(const char *user) {
+/* ---------- access ---------- */
+
+const char *access_name(int level) {
+    static const char *names[] = { "none", "read", "edit", "owner" };
+    return names[level];
+}
+
+int storage_get_owner(int doc_id, char *owner, size_t size, int *everyone) {
     pthread_mutex_lock(&db_mutex);
     int rc = -1;
     if (db) {
-        sqlite3_stmt *s = prep(ST_REMOVE_PASSWORD);
-        sqlite3_bind_text(s, 1, user, -1, SQLITE_TRANSIENT);
-        if (step_done(s) == 0) rc = sqlite3_changes(db) > 0;
+        sqlite3_stmt *s = prep(ST_GET_OWNER);
+        sqlite3_bind_int(s, 1, doc_id);
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            snprintf(owner, size, "%s", (const char *)sqlite3_column_text(s, 0));
+            *everyone = sqlite3_column_int(s, 1);
+            rc = 0;
+        }
         sqlite3_reset(s);
     }
     pthread_mutex_unlock(&db_mutex);
     return rc;
+}
+
+/* Run a statement on (doc_id, user, level), leaving out user if NULL and level if < 0. */
+static int access_change(int which, int doc_id, const char *user, int level) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(which);
+        int k = 1;
+        sqlite3_bind_int(s, k++, doc_id);
+        if (user) sqlite3_bind_text(s, k++, user, -1, SQLITE_TRANSIENT);
+        if (level >= 0) sqlite3_bind_int(s, k++, level);
+        rc = step_done(s);
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_set_owner(int doc_id, const char *owner) {
+    return access_change(ST_SET_OWNER, doc_id, owner, -1);
+}
+
+int storage_set_everyone(int doc_id, int level) {
+    return access_change(ST_SET_EVERYONE, doc_id, NULL, level);
+}
+
+int storage_set_share(int doc_id, const char *user, int level) {
+    if (level == ACCESS_NONE) return access_change(ST_REMOVE_SHARE, doc_id, user, -1);
+    return access_change(ST_SET_SHARE, doc_id, user, level);
+}
+
+int storage_get_share(int doc_id, const char *user) {
+    pthread_mutex_lock(&db_mutex);
+    int level = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_GET_SHARE);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_text(s, 2, user, -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_ROW) level = sqlite3_column_int(s, 0);
+        else if (rc == SQLITE_DONE) level = ACCESS_NONE;
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return level;
 }
 
 long storage_last_session_rev(int doc_id, const char *session) {
@@ -674,18 +758,21 @@ static char *sb_finish(StrBuf *b) {
     return b->s;
 }
 
-char *storage_list_docs(void) {
+char *storage_list_docs(const char *user) {
     pthread_mutex_lock(&db_mutex);
     StrBuf body = {0};
     int count = 0, ok = 0;
     if (db) {
         sqlite3_stmt *s = prep(ST_LIST_DOCS);
+        if (user) sqlite3_bind_text(s, 1, user, -1, SQLITE_TRANSIENT);
         int r;
         while ((r = sqlite3_step(s)) == SQLITE_ROW) {
-            sb_printf(&body, "%s %d lines, rev %lld\n",
+            const char *owner = (const char *)sqlite3_column_text(s, 3);
+            sb_printf(&body, "%s %d lines, rev %lld%s%s\n",
                       (const char *)sqlite3_column_text(s, 0),
                       sqlite3_column_int(s, 2),
-                      (long long)sqlite3_column_int64(s, 1));
+                      (long long)sqlite3_column_int64(s, 1),
+                      owner ? ", owner " : "", owner ? owner : "");
             count++;
         }
         ok = (r == SQLITE_DONE);
@@ -697,6 +784,32 @@ char *storage_list_docs(void) {
     if (!ok || (count && !rows)) { free(rows); return NULL; }
     StrBuf out = {0};
     sb_printf(&out, "DOCS %d\n%s", count, rows ? rows : "");
+    free(rows);
+    return sb_finish(&out);
+}
+
+char *storage_list_shares(int doc_id) {
+    pthread_mutex_lock(&db_mutex);
+    StrBuf body = {0};
+    int count = 0, ok = 0;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_LIST_SHARES);
+        sqlite3_bind_int(s, 1, doc_id);
+        int r;
+        while ((r = sqlite3_step(s)) == SQLITE_ROW) {
+            sb_printf(&body, "%s %s\n", (const char *)sqlite3_column_text(s, 1),
+                      access_name(sqlite3_column_int(s, 2)));
+            count++;
+        }
+        ok = (r == SQLITE_DONE);
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+
+    char *rows = sb_finish(&body);
+    if (!ok || (count && !rows)) { free(rows); return NULL; }
+    StrBuf out = {0};
+    sb_printf(&out, "SHARES %d\n%s", count, rows ? rows : "");
     free(rows);
     return sb_finish(&out);
 }

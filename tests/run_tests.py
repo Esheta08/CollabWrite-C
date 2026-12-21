@@ -13,7 +13,7 @@ import os, signal, socket, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HELPERS = os.path.join("build", "tests")
 UNIT = ["test_diff", "test_password", "test_ot", "test_doc_sync"]
-INTEGRATION = ["test_documents", "test_users", "test_passwords", "test_versions", "test_revisions",
+INTEGRATION = ["test_documents", "test_users", "test_passwords", "test_access", "test_versions", "test_revisions",
                "test_slow_client", "test_sync_bots", "test_reconnect", "test_editor"]
 TIME_LIMIT = int(os.environ.get("TEST_TIME_LIMIT", "600"))
 PORT = 12345

@@ -59,6 +59,16 @@ static void reply_owned(Client *c, char *text) {
     free(text);
 }
 
+/* Commands that show something of the open document. Those that change it
+ * check for themselves, holding its lock. */
+static int needs_read_access(char *line) {
+    static const char *commands[] = { "GET", "RESUME", "WHO", "CURSOR", "BLAME", "HISTORY", "VERSIONS",
+                                      "DIFF", "RESTORE", "SHARES", "PRINT", NULL };
+    for (int i = 0; commands[i]; i++)
+        if (match_cmd(line, commands[i])) return 1;
+    return 0;
+}
+
 void handle_command(Client *c, char *line) {
     size_t L = strlen(line);
     if (L && line[L - 1] == '\r') line[--L] = '\0';  /* tolerate CRLF (telnet, nc -C) */
@@ -82,6 +92,8 @@ void handle_command(Client *c, char *line) {
         line = p;
     }
 
+    if (needs_read_access(line) && !require_access(c, ACCESS_READ)) return;
+
     if ((args = match_cmd(line, "INS")))      edit_command(c, INSERT_OP, args, "INS <pos> <text>", base_rev);
     else if ((args = match_cmd(line, "DEL"))) edit_command(c, DELETE_OP, args, "DEL <pos>", base_rev);
     else if ((args = match_cmd(line, "UPD"))) edit_command(c, UPDATE_OP, args, "UPD <pos> <text>", base_rev);
@@ -97,10 +109,13 @@ void handle_command(Client *c, char *line) {
     else if (strcmp(line, "REDO") == 0)       undo_redo_command(c, 0);
     else if ((args = match_cmd(line, "NEW")))  open_command(c, args, DOC_CREATE);
     else if ((args = match_cmd(line, "OPEN"))) open_command(c, args, DOC_OPEN);
-    else if (strcmp(line, "LIST") == 0)       reply_owned(c, storage_list_docs());
+    else if (strcmp(line, "LIST") == 0)       reply_owned(c, storage_list_docs(c->verified ? c->user : NULL));
     else if ((args = match_cmd(line, "LOGIN")))  login_command(c, args);
     else if ((args = match_cmd(line, "REGISTER"))) register_command(c, args);
     else if ((args = match_cmd(line, "PASSWD")))   passwd_command(c, args);
+    else if (strcmp(line, "CLAIM") == 0)      claim_command(c);
+    else if ((args = match_cmd(line, "SHARE"))) share_command(c, args);
+    else if (strcmp(line, "SHARES") == 0)     reply_owned(c, storage_list_shares(d->id));
     else if ((args = match_cmd(line, "SESSION"))) session_command(c, args);
     else if (strcmp(line, "RESUME") == 0)     resume_command(c);
     else if (strcmp(line, "WHO") == 0)        who_command(c);
@@ -123,6 +138,10 @@ void handle_command(Client *c, char *line) {
         /* One reply, sent while holding the lock: the text and its revision
          * match, and no APPLY can arrive in the middle of it or before it. */
         pthread_mutex_lock(&d->lock);
+        if (!require_access(c, ACCESS_READ)) {
+            pthread_mutex_unlock(&d->lock);
+            return;
+        }
         char *text = buffer_to_string(d->buf);
         replyf(c, "DOC %d rev %ld\n%s", d->buf->line_count, d->rev, text ? text : "");
         pthread_mutex_unlock(&d->lock);

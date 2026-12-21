@@ -115,6 +115,13 @@ int sync_busy(const DocSync *s);
  * before a document is loaded or while another one is being opened. */
 int sync_editable(const DocSync *s);
 
+/*
+ * We may not edit this document any more: forget unsent edits (the server
+ * refuses them) and take its text as it is. Returns 1 if the caller must send
+ * GET for that, 0 if a DOC block is on its way already.
+ */
+int sync_discard(DocSync *s);
+
 /* Reloading moves text around; keep this cursor on the same character. */
 void sync_follow_cursor(DocSync *s, int *line, int *col);
 

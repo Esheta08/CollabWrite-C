@@ -11,7 +11,7 @@ HEADERS = $(wildcard $(SRC)/*.h)
 
 all: server client editor
 
-SERVER_SRC = $(SRC)/server.c $(SRC)/commands.c $(SRC)/clients.c $(SRC)/documents.c $(SRC)/edits.c \
+SERVER_SRC = $(SRC)/server.c $(SRC)/commands.c $(SRC)/clients.c $(SRC)/documents.c $(SRC)/access.c $(SRC)/edits.c \
              $(SRC)/users.c $(SRC)/versions.c $(SRC)/dictionary.c $(SRC)/storage.c
 
 server: $(COMMON) $(SERVER_SRC) build/password.o $(HEADERS)

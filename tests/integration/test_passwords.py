@@ -141,15 +141,17 @@ e.keys("QUIT\r"); check("client: quits, passwords never on screen", e.end() and 
 
 # ---- forgotten password, also while the server runs ----
 r=subprocess.run([SERVER,"-d",DB,"-r","ann"],capture_output=True,text=True)
-check("server -r removes a password", r.returncode==0 and "Removed the password of 'ann'" in r.stdout, (r.stdout,r.stderr))
-r=subprocess.run([SERVER,"-d",DB,"-r","ann"],capture_output=True,text=True); check("server -r: nothing to remove", r.returncode==1)
-a=C(); check("the name is free again", a.ask("LOGIN ann")=="WELCOME ann"); a.close(); stop()
+new=r.stdout.split("'ann': ")[-1].split("\n")[0]
+check("server -r sets a new password", r.returncode==0 and len(new)==16, (r.stdout,r.stderr))
+r=subprocess.run([SERVER,"-d",DB,"-r","nobody"],capture_output=True,text=True); check("server -r: no such password", r.returncode==1)
+a=C(); check("only the new password works", a.ask("LOGIN ann")=="ERR password needed for 'ann'" and
+  a.ask("LOGIN ann fourth-secret")=="ERR wrong password" and a.ask("LOGIN ann "+new)=="WELCOME ann"); a.close(); stop()
 
 # ---- upgrade from v5 ----
-con=sqlite3.connect(DB); con.executescript("DROP TABLE accounts; PRAGMA user_version=5;"); con.close()
+con=sqlite3.connect(DB); con.executescript("DROP TABLE accounts; ALTER TABLE documents DROP COLUMN owner; ALTER TABLE documents DROP COLUMN everyone; PRAGMA user_version=5;"); con.close()
 start(); a=C(); a.ask("LOGIN ann"); r=a.ask("REGISTER brand-new-one"); a.send("GET"); r2=a.until("DOC"); a.close(); stop()
 LOG.seek(0); log=LOG.read()
-check("v5 database upgraded, text kept", "from v5 to v6" in log and r=="REGISTERED ann" and r2.startswith("DOC 2 rev 2"), (r,r2))
+check("v5 database upgraded, text kept", "from v5 to v7" in log and r=="REGISTERED ann" and r2.startswith("DOC 2 rev 2"), (r,r2))
 check("no password in the server's log", "secret" not in log and "guess-" not in log)
 check("no sanitizer or storage errors", "Sanitizer" not in log and "[STORAGE] " not in log.replace("[STORAGE] Upgraded",""), log[-1500:])
 finish()

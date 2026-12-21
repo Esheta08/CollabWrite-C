@@ -705,6 +705,13 @@ void sync_disconnected(DocSync *s) {
     s->offline = 1;
 }
 
+int sync_discard(DocSync *s) {
+    int ask = s->load_next_doc == SYNC_LOAD_NONE;
+    clear_queue(s);
+    s->load_next_doc = SYNC_LOAD_REPLACE;
+    return ask;
+}
+
 static void load_document(DocSync *s, long rev, char **lines, int n, SyncEvent *ev) {
     ev->kind = SYNC_EV_LOADED;
     if (s->load_next_doc == SYNC_LOAD_MERGE && s->loaded) {

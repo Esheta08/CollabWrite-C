@@ -22,7 +22,7 @@ int valid_name(const char *name, size_t max) {
 
 /* Find an open document, or load (and with DOC_CREATE / DOC_OPEN_OR_CREATE,
  * create) it from storage. On failure returns NULL and sets *err. */
-Document *get_document(const char *name, int mode, const char **err) {
+Document *get_document(const char *name, int mode, const char *owner, const char **err) {
     pthread_mutex_lock(&docs_mutex);
     Document *d;
     for (d = g_docs; d; d = d->next)
@@ -44,7 +44,7 @@ Document *get_document(const char *name, int mode, const char **err) {
     } else if (id < 0) {
         *err = "storage error";
     } else {
-        if (id == 0) id = storage_create_doc(name);
+        if (id == 0) id = storage_create_doc(name, owner);
         if (id <= 0) {
             *err = (id == 0) ? "document already exists" : "storage error";
         } else if ((d = calloc(1, sizeof(Document))) == NULL ||
@@ -57,7 +57,8 @@ Document *get_document(const char *name, int mode, const char **err) {
             snprintf(d->name, sizeof(d->name), "%s", name);
             d->buf = createBuffer();
             pthread_mutex_init(&d->lock, NULL);
-            if (storage_load_doc(id, d->buf, &d->rev) < 0) {
+            if (storage_load_doc(id, d->buf, &d->rev) < 0 ||
+                storage_get_owner(id, d->owner, sizeof(d->owner), &d->everyone) < 0) {
                 freeBuffer(d->buf);
                 pthread_mutex_destroy(&d->lock);
                 free(d->recent);
@@ -84,18 +85,27 @@ Document *get_document(const char *name, int mode, const char **err) {
 void join_document(Client *c, Document *d) {
     Document *old = c->doc;
     pthread_mutex_lock(&d->lock);
+    int level = client_access(c, d);
+    if (level < ACCESS_READ) {
+        pthread_mutex_unlock(&d->lock);
+        replyf(c, "ERR no access to '%s'\n", d->name);
+        return;
+    }
     char *text = buffer_to_string(d->buf);
     pthread_mutex_lock(&clients_mutex);
+    int had_access = c->access > ACCESS_NONE;     /* else the old room has seen us leave */
     c->doc = d;
+    c->access = level;
     c->cursor = 0;
     pthread_mutex_unlock(&clients_mutex);
     replyf(c, "OPENED %s rev %ld\nDOC %d rev %ld\n%s",
            d->name, d->rev, d->buf->line_count, d->rev, text ? text : "");
-    if (old != d) broadcast_docf(d, c, "JOIN %s\n", c->user);
+    if (d->owner[0]) replyf(c, "ACCESS %s %s\n", access_name(level), d->name);
+    if (old != d || !had_access) broadcast_docf(d, c, "JOIN %s\n", c->user);
     pthread_mutex_unlock(&d->lock);
     free(text);
 
-    if (old && old != d) broadcast_docf(old, NULL, "LEAVE %s\n", c->user);
+    if (old && old != d && had_access) broadcast_docf(old, NULL, "LEAVE %s\n", c->user);
 }
 
 /* OPEN, NEW */
@@ -105,7 +115,7 @@ void open_command(Client *c, const char *name, int mode) {
         return;
     }
     const char *err = "error";
-    Document *d = get_document(name, mode, &err);
+    Document *d = get_document(name, mode, c->verified ? c->user : NULL, &err);
     if (!d) {
         replyf(c, "ERR %s\n", err);
         return;
