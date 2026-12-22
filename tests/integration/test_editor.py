@@ -115,11 +115,13 @@ keys("Z"); time.sleep(.4)
 check("Backspace joins the lines and bob's text lands in the joined line, alice's cursor kept its place",
       doc()[-1]=="XY_Zcab!" and len(doc())==n+1, doc()[-2:])
 keys("\x11", .5)                              # Ctrl+Q
-wp, st = 0, 0
-for _ in range(100):                          # up to 10 s (slower under sanitizers)
+# Wait by the clock: once the editor has closed its terminal, pump() returns at
+# once, so counting rounds gave it almost no time to finish exiting.
+wp, st, end = 0, 0, time.time()+20             # slower under sanitizers
+while time.time() < end:
     wp, st = os.waitpid(pid, os.WNOHANG)
     if wp == pid: break
-    pump(.1)
+    pump(.1); time.sleep(.05)
 check("Ctrl+Q exits cleanly", wp==pid and os.WEXITSTATUS(st)==0, (wp, st))
 bob.close()
 srv.send_signal(signal.SIGINT); out,_=srv.communicate(timeout=10)
