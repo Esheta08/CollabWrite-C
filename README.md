@@ -12,6 +12,39 @@ editing simultaneously while preserving correctness. The project blends theoreti
 concepts with practical system-level programming to create a functional collaborative tool that
 demonstrates how real-time editors work under the hood.
 
+## Quick start
+
+Two people editing one document on one machine, in three terminals:
+
+```bash
+# 1. Install the libraries (macOS: brew install openssl; Debian/Ubuntu below) and build
+sudo apt install build-essential libsqlite3-dev libncurses-dev libssl-dev
+git clone https://github.com/Esheta08/CollabWrite-C.git
+cd CollabWrite-C
+make
+```
+
+```bash
+# 2. Terminal 1: start the server (keep it running; Ctrl+C stops it)
+./server
+```
+
+```bash
+# 3. Terminal 2: alice opens the document "notes" (it is created the first time)
+./editor 127.0.0.1 alice notes
+```
+
+```bash
+# 4. Terminal 3: bob opens the same document
+./editor 127.0.0.1 bob notes
+```
+
+Type in either window and the text appears in the other. The first connection prints the
+server's key fingerprint and remembers it (see [Encryption](#encryption)). In the editor, Ctrl+G
+shows help, Ctrl+Z / Ctrl+Y undo and redo your own changes, Ctrl+S saves a version, and Ctrl+Q
+quits. To protect your name, press Ctrl+P and type `REGISTER`. To edit from another computer on
+the LAN, use the server's IP address in place of `127.0.0.1`.
+
 ## Build
 
 Requires a C compiler, POSIX threads, SQLite 3, ncurses and OpenSSL 3 or later (macOS or Linux).
