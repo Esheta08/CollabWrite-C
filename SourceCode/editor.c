@@ -562,7 +562,7 @@ static void show_help(void) {
         "Tab            accept the first suggestion (else 4 spaces)",
         "Ctrl+K         delete the current line",
         "Ctrl+S         save a version (SNAP)",
-        "Ctrl+Z/Ctrl+Y  undo / redo (shared by everyone in the document)",
+        "Ctrl+Z/Ctrl+Y  undo / redo your own changes (a word of typing at a time)",
         "Ctrl+W         who is here and which line they are on",
         "Ctrl+P         type any server command, e.g. VERSIONS, DIFF 1,",
         "               or REGISTER to protect your name with a password,",

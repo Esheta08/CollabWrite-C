@@ -151,7 +151,7 @@ a=C(); check("only the new password works", a.ask("LOGIN ann")=="ERR password ne
 con=sqlite3.connect(DB); con.executescript("DROP TABLE accounts; ALTER TABLE documents DROP COLUMN owner; ALTER TABLE documents DROP COLUMN everyone; PRAGMA user_version=5;"); con.close()
 start(); a=C(); a.ask("LOGIN ann"); r=a.ask("REGISTER brand-new-one"); a.send("GET"); r2=a.until("DOC"); a.close(); stop()
 LOG.seek(0); log=LOG.read()
-check("v5 database upgraded, text kept", "from v5 to v7" in log and r=="REGISTERED ann" and r2.startswith("DOC 2 rev 2"), (r,r2))
+check("v5 database upgraded, text kept", "from v5 to v8" in log and r=="REGISTERED ann" and r2.startswith("DOC 2 rev 2"), (r,r2))
 check("no password in the server's log", "secret" not in log and "guess-" not in log)
 check("no sanitizer or storage errors", "Sanitizer" not in log and "[STORAGE] " not in log.replace("[STORAGE] Upgraded",""), log[-1500:])
 finish()

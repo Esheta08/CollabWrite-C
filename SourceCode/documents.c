@@ -56,6 +56,7 @@ Document *get_document(const char *name, int mode, const char *owner, const char
             d->id = id;
             snprintf(d->name, sizeof(d->name), "%s", name);
             d->buf = createBuffer();
+            d->buf->keep_history = 0;           /* each user's history is in undo.c */
             pthread_mutex_init(&d->lock, NULL);
             if (storage_load_doc(id, d->buf, &d->rev) < 0 ||
                 storage_get_owner(id, d->owner, sizeof(d->owner), &d->everyone) < 0) {
@@ -67,6 +68,9 @@ Document *get_document(const char *name, int mode, const char *owner, const char
                 *err = "storage error";
             } else {
                 d->load_rev = d->rev;
+                pthread_mutex_lock(&d->lock);
+                undo_load(d);
+                pthread_mutex_unlock(&d->lock);
                 d->next = g_docs;
                 g_docs = d;
                 printf("[SERVER] Loaded document '%s' (%d lines, rev %ld)\n",
@@ -77,6 +81,12 @@ Document *get_document(const char *name, int mode, const char *owner, const char
     }
     pthread_mutex_unlock(&docs_mutex);
     return d;
+}
+
+void for_each_document(void (*fn)(Document *d)) {
+    pthread_mutex_lock(&docs_mutex);
+    for (Document *d = g_docs; d; d = d->next) fn(d);
+    pthread_mutex_unlock(&docs_mutex);
 }
 
 /* Move the client into document d and send it the full text. The text is

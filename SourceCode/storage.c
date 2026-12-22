@@ -11,8 +11,9 @@
 /* 1: initial; 2: lines.author, lines.updated_at;
  * 3: versions table, documents.current_vid, 'restore' operations;
  * 4: 'SPLIT' and 'JOIN' operations; 5: operations.session;
- * 6: accounts table; 7: documents.owner, documents.everyone, shares table */
-#define SCHEMA_VERSION 7
+ * 6: accounts table; 7: documents.owner, documents.everyone, shares table;
+ * 8: undo_entries table */
+#define SCHEMA_VERSION 8
 
 /* The operations log: one row per change, numbered per document. */
 #define OPERATIONS_COLUMNS \
@@ -82,6 +83,22 @@ static const char *SCHEMA =
     "  hash       BLOB NOT NULL,"
     "  iterations INTEGER NOT NULL,"
     "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
+    ");"
+    /* Each user's undo and redo lists (see undo.c). line and col were right
+     * at revision rev; changes after it are applied to them when loading. */
+    "CREATE TABLE IF NOT EXISTS undo_entries ("
+    "  doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,"
+    "  seq    INTEGER NOT NULL,"          /* larger is newer */
+    "  user   TEXT NOT NULL,"
+    "  redo   INTEGER NOT NULL,"          /* 0: the undo list, 1: the redo list */
+    "  type   INTEGER NOT NULL,"
+    "  line   INTEGER NOT NULL,"
+    "  col    INTEGER NOT NULL,"
+    "  n      INTEGER NOT NULL,"
+    "  text   TEXT,"
+    "  expect TEXT,"
+    "  rev    INTEGER NOT NULL,"
+    "  PRIMARY KEY (doc_id, seq)"
     ");";
 
 /* Prepared once in storage_open, reused for every call. */
@@ -92,6 +109,7 @@ enum {
     ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
     ST_LAST_SESSION_REV, ST_GET_PASSWORD, ST_SET_PASSWORD,
     ST_GET_OWNER, ST_SET_OWNER, ST_SET_EVERYONE, ST_GET_SHARE, ST_SET_SHARE, ST_REMOVE_SHARE, ST_LIST_SHARES,
+    ST_UNDO_PUT, ST_UNDO_DELETE, ST_UNDO_CLEAR, ST_UNDO_LOAD, ST_CHANGES_SINCE,
     ST_COUNT
 };
 
@@ -131,6 +149,14 @@ static const char *SQL[ST_COUNT] = {
                        " UNION ALL SELECT 1, 'everyone', everyone FROM documents WHERE id = ?1"
                        " UNION ALL SELECT 2, user, level FROM shares WHERE doc_id = ?1"
                        " ORDER BY 1, 2",
+    [ST_UNDO_PUT]    = "INSERT OR REPLACE INTO undo_entries(doc_id, seq, user, redo, type, line, col, n, text, expect, rev)"
+                       " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    [ST_UNDO_DELETE] = "DELETE FROM undo_entries WHERE doc_id = ?1 AND seq = ?2",
+    [ST_UNDO_CLEAR]  = "DELETE FROM undo_entries WHERE doc_id = ?1",
+    [ST_UNDO_LOAD]   = "SELECT seq, user, redo, type, line, col, n, text, expect, rev"
+                       " FROM undo_entries WHERE doc_id = ?1 ORDER BY seq",
+    [ST_CHANGES_SINCE] = "SELECT rev, type, position, old_text, new_text FROM operations"
+                       " WHERE doc_id = ?1 AND rev > ?2 ORDER BY rev",
     [ST_LIST_DOCS]   = "SELECT d.name, d.head_rev,"
                        " (SELECT COUNT(*) FROM lines l WHERE l.doc_id = d.id), d.owner"
                        " FROM documents d"
@@ -235,7 +261,7 @@ static int migrate(void) {
                      exec("ALTER TABLE operations_new RENAME TO operations;") < 0;
         if (!failed && v == 4)
             failed = exec("ALTER TABLE operations ADD COLUMN session TEXT;") < 0;
-        if (!failed)           /* existing documents stay open to everyone */
+        if (!failed && v < 7)  /* existing documents stay open to everyone */
             failed = exec("ALTER TABLE documents ADD COLUMN owner TEXT;") < 0 ||
                      exec("ALTER TABLE documents ADD COLUMN everyone INTEGER NOT NULL DEFAULT 2;") < 0;
         if (failed) {
@@ -918,4 +944,112 @@ char *storage_versions(int doc_id) {
     sb_printf(&out, "VERSIONS %d\n%s", count, rows ? rows : "");
     free(rows);
     return sb_finish(&out);
+}
+
+/* ---------- undo histories ---------- */
+
+static int undo_put(int doc_id, const StoredUndo *u) {
+    sqlite3_stmt *s = prep(ST_UNDO_PUT);
+    sqlite3_bind_int(s, 1, doc_id);
+    sqlite3_bind_int64(s, 2, u->seq);
+    sqlite3_bind_text(s, 3, u->user, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(s, 4, u->redo);
+    sqlite3_bind_int(s, 5, u->type);
+    sqlite3_bind_int(s, 6, u->line);
+    sqlite3_bind_int(s, 7, u->col);
+    sqlite3_bind_int(s, 8, u->n);
+    if (u->text) sqlite3_bind_text(s, 9, u->text, -1, SQLITE_TRANSIENT);
+    if (u->expect) sqlite3_bind_text(s, 10, u->expect, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 11, u->rev);
+    return step_done(s);
+}
+
+int storage_undo_put(int doc_id, const StoredUndo *u) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = db ? undo_put(doc_id, u) : -1;
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+static int undo_by_doc(int which, int doc_id, long seq) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(which);
+        sqlite3_bind_int(s, 1, doc_id);
+        if (which == ST_UNDO_DELETE) sqlite3_bind_int64(s, 2, seq);
+        rc = step_done(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_undo_delete(int doc_id, long seq) { return undo_by_doc(ST_UNDO_DELETE, doc_id, seq); }
+int storage_undo_clear(int doc_id) { return undo_by_doc(ST_UNDO_CLEAR, doc_id, 0); }
+
+int storage_undo_replace(int doc_id, const StoredUndo *u, int n) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db && exec("BEGIN IMMEDIATE;") == 0) {
+        sqlite3_stmt *s = prep(ST_UNDO_CLEAR);
+        sqlite3_bind_int(s, 1, doc_id);
+        rc = step_done(s);
+        for (int i = 0; rc == 0 && i < n; i++) rc = undo_put(doc_id, &u[i]);
+        if (rc < 0 || exec("COMMIT;") < 0) {
+            rollback();
+            rc = -1;
+        }
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_undo_load(int doc_id, void (*fn)(void *arg, const StoredUndo *u), void *arg) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_UNDO_LOAD);
+        sqlite3_bind_int(s, 1, doc_id);
+        int r;
+        while ((r = sqlite3_step(s)) == SQLITE_ROW) {
+            StoredUndo u = {
+                sqlite3_column_int64(s, 0), (const char *)sqlite3_column_text(s, 1), sqlite3_column_int(s, 2),
+                sqlite3_column_int(s, 3), sqlite3_column_int(s, 4), sqlite3_column_int(s, 5),
+                sqlite3_column_int(s, 6), (const char *)sqlite3_column_text(s, 7),
+                (const char *)sqlite3_column_text(s, 8), sqlite3_column_int64(s, 9)
+            };
+            fn(arg, &u);
+        }
+        rc = r == SQLITE_DONE ? 0 : -1;
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+static int type_from_name(const char *name) {
+    static const int types[] = { INSERT_OP, DELETE_OP, UPDATE_OP, SPLIT_OP, JOIN_OP };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+        if (name && strcmp(name, type_name(types[i])) == 0) return types[i];
+    return -1;
+}
+
+int storage_changes_since(int doc_id, long rev,
+                          void (*fn)(void *arg, long rev, int type, int pos, const char *old_text, const char *new_text),
+                          void *arg) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_CHANGES_SINCE);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_int64(s, 2, rev);
+        int r;
+        while ((r = sqlite3_step(s)) == SQLITE_ROW)
+            fn(arg, sqlite3_column_int64(s, 0), type_from_name((const char *)sqlite3_column_text(s, 1)),
+               sqlite3_column_int(s, 2), (const char *)sqlite3_column_text(s, 3), (const char *)sqlite3_column_text(s, 4));
+        rc = r == SQLITE_DONE ? 0 : -1;
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
 }

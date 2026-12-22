@@ -23,6 +23,7 @@ TextBuffer* createBuffer() {
     buffer->line_count = 0;
     buffer->undoStack = createStack();
     buffer->redoStack = createStack();
+    buffer->keep_history = 1;
     return buffer;
 }
 
@@ -91,6 +92,11 @@ static char *raw_update(TextBuffer *buffer, int position, const char *newText) {
 /* Record a new user edit: push it on the undo stack and drop the redo history.
  * Takes ownership of oldText/newText. */
 static void record(TextBuffer *buffer, int type, int position, char *oldText, char *newText) {
+    if (!buffer->keep_history) {
+        free(oldText);
+        free(newText);
+        return;
+    }
     EditOperation *op = (EditOperation*)malloc(sizeof(EditOperation));
     if (!op) {
         fprintf(stderr, "Memory allocation failed\n");

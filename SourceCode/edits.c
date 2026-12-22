@@ -92,6 +92,7 @@ static void announce_op(Document *d, Client *by, long rev, const OtOp *op, const
     r->len = op->len;
     snprintf(r->user, sizeof(r->user), "%s", by->user);
     move_cursors(d, by, op->type, op->line);
+    undo_transform(d, op, op->type == CHAR_INSERT_OP ? text : NULL);
 }
 
 /* A change as stored (used by UNDO, REDO and RESTORE). */
@@ -112,6 +113,69 @@ static const char *drop_reason(int done_type) {
         case INSERT_OP:      return "a line was inserted between them";
         default:             return "it no longer applies";
     }
+}
+
+/*
+ * Save one change, apply it to the text and tell the room; caller holds
+ * d->lock and has checked op's position against the current text. text is the
+ * new line for INS and UPD and the characters for CINS. JOIN's column is set
+ * here (the length of the first line). If old_line is given, it gets a copy of
+ * the line as it was (DEL, UPD, CDEL), for undo histories. Returns the new
+ * revision, or -1 if it could not be saved (nothing changed).
+ */
+long commit_change(Document *d, Client *c, const char *session, const char *source,
+                   OtOp *op, const char *text, int ack, char **old_line) {
+    int type = op->type, pos = op->line;
+    int is_char = type == CHAR_INSERT_OP || type == CHAR_DELETE_OP;
+    const char *old_text = type != INSERT_OP ? getLine(d->buf, pos) : NULL;
+    if (old_line) *old_line = NULL;
+
+    /* The line's new text (for SPLIT, the part it keeps; for JOIN, both lines). */
+    char *spliced = NULL;
+    const char *new_text = (type == DELETE_OP) ? NULL : text;
+    if (is_char || type == SPLIT_OP || type == JOIN_OP) {
+        size_t len = strlen(old_text), add = 0;
+        if (type == CHAR_INSERT_OP) add = (size_t)op->len;
+        if (type == JOIN_OP) add = strlen(getLine(d->buf, pos + 1));
+        spliced = malloc(len + add + 1);
+        if (!spliced) return -1;
+        if (type == SPLIT_OP) {
+            memcpy(spliced, old_text, (size_t)op->col);
+            spliced[op->col] = '\0';
+        } else if (type == JOIN_OP) {
+            op->col = (int)len;
+            memcpy(spliced, old_text, len);
+            memcpy(spliced + len, getLine(d->buf, pos + 1), add + 1);
+        } else if (type == CHAR_INSERT_OP) {
+            memcpy(spliced, old_text, (size_t)op->col);
+            memcpy(spliced + op->col, text, add);
+            memcpy(spliced + op->col + add, old_text + op->col, len - (size_t)op->col + 1);
+        } else {
+            memcpy(spliced, old_text, (size_t)op->col);
+            memcpy(spliced + op->col, old_text + op->col + 1, len - (size_t)op->col);
+        }
+        new_text = spliced;
+    }
+
+    int stored_type = is_char ? UPDATE_OP : type;
+    long rev = storage_record_edit(d->id, c->user, session, source, stored_type, pos, old_text, new_text);
+    if (rev < 0) {
+        free(spliced);
+        return -1;
+    }
+    if (old_line && old_text && (type == DELETE_OP || type == UPDATE_OP || type == CHAR_DELETE_OP))
+        *old_line = strdup(old_text);
+    d->rev = rev;
+    switch (stored_type) {
+        case INSERT_OP: insertLine(d->buf, pos, new_text); break;
+        case DELETE_OP: deleteLine(d->buf, pos); break;
+        case UPDATE_OP: updateLine(d->buf, pos, new_text); break;
+        case SPLIT_OP:  splitLine(d->buf, pos, op->col); break;
+        case JOIN_OP:   joinLines(d->buf, pos); break;
+    }
+    announce_op(d, c, rev, op, type == CHAR_INSERT_OP ? text : new_text, ack);
+    free(spliced);
+    return rev;
 }
 
 /*
@@ -210,59 +274,19 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
         return;
     }
 
-    /* The line's new text (for SPLIT, the part it keeps; for JOIN, both lines). */
-    char *spliced = NULL;
-    const char *new_text = (type == DELETE_OP) ? NULL : args;
-    if (is_char || type == SPLIT_OP || type == JOIN_OP) {
-        size_t len = strlen(old_text), add = 0;
-        if (type == CHAR_INSERT_OP) add = (size_t)op.len;
-        if (type == JOIN_OP) add = strlen(getLine(d->buf, pos + 1));
-        spliced = malloc(len + add + 1);
-        if (!spliced) {
-            if (base_rev >= 0) replyf(c, "CONFLICT dropped %s %s @%ld: out of memory\n", what, where, base_rev);
-            else replyf(c, "ERR out of memory\n");
-            pthread_mutex_unlock(&d->lock);
-            return;
-        }
-        if (type == SPLIT_OP) {
-            memcpy(spliced, old_text, (size_t)op.col);
-            spliced[op.col] = '\0';
-        } else if (type == JOIN_OP) {
-            op.col = (int)len;
-            memcpy(spliced, old_text, len);
-            memcpy(spliced + len, getLine(d->buf, pos + 1), add + 1);
-        } else if (type == CHAR_INSERT_OP) {
-            memcpy(spliced, old_text, (size_t)op.col);
-            memcpy(spliced + op.col, args, add);
-            memcpy(spliced + op.col + add, old_text + op.col, len - (size_t)op.col + 1);
-        } else {
-            memcpy(spliced, old_text, (size_t)op.col);
-            memcpy(spliced + op.col, old_text + op.col + 1, len - (size_t)op.col);
-        }
-        new_text = spliced;
-    }
-
-    int stored_type = is_char ? UPDATE_OP : type;
-    long rev = storage_record_edit(d->id, c->user, base_rev >= 0 && c->session[0] ? c->session : NULL,
-                                   "edit", stored_type, pos, old_text, new_text);
+    char *old_line = NULL;           /* for the author's undo history */
+    long rev = commit_change(d, c, base_rev >= 0 && c->session[0] ? c->session : NULL, "edit",
+                             &op, args, base_rev >= 0, &old_line);
     if (rev < 0) {
         if (base_rev >= 0)
             replyf(c, "CONFLICT dropped %s %s @%ld: could not save edit\n", what, where, base_rev);
         else
             replyf(c, "ERR could not save edit\n");
         pthread_mutex_unlock(&d->lock);
-        free(spliced);
         return;
     }
-    d->rev = rev;
-    switch (stored_type) {
-        case INSERT_OP: insertLine(d->buf, pos, new_text); break;
-        case DELETE_OP: deleteLine(d->buf, pos); break;
-        case UPDATE_OP: updateLine(d->buf, pos, new_text); break;
-        case SPLIT_OP:  splitLine(d->buf, pos, op.col); break;
-        case JOIN_OP:   joinLines(d->buf, pos); break;
-    }
-    announce_op(d, c, rev, &op, type == CHAR_INSERT_OP ? args : new_text, base_rev >= 0);
+    undo_record(d, c, &op, old_line, args);
+    free(old_line);
     int open_to_all = d->everyone >= ACCESS_READ;
     pthread_mutex_unlock(&d->lock);
 
@@ -273,50 +297,5 @@ void edit_command(Client *c, int type, char *args, const char *usage, long base_
      * still being typed, and would put fragments into the dictionary.
      * SPLIT and JOIN only move text that is already there. Words of a private
      * document stay there: suggestions are shown to everyone. */
-    if (open_to_all && (type == INSERT_OP || type == UPDATE_OP)) learn_words(new_text);
-    free(spliced);
-}
-
-/* UNDO / REDO: work out the change it makes, save it, then apply it. */
-void undo_redo_command(Client *c, int is_undo) {
-    Document *d = c->doc;
-    pthread_mutex_lock(&d->lock);
-    if (c->replaced || !require_access(c, ACCESS_EDIT)) {
-        pthread_mutex_unlock(&d->lock);
-        return;
-    }
-    const EditOperation *op = is_undo ? peekUndo(d->buf) : peekRedo(d->buf);
-    if (!op) {
-        pthread_mutex_unlock(&d->lock);
-        replyf(c, "ERR nothing to %s\n", is_undo ? "undo" : "redo");
-        return;
-    }
-
-    /* Redo repeats the operation; undo applies its inverse. */
-    int type = op->type;
-    const char *old_text = op->oldText, *new_text = op->newText;
-    if (is_undo) {
-        switch (op->type) {
-            case INSERT_OP: type = DELETE_OP; old_text = op->newText; new_text = NULL; break;
-            case DELETE_OP: type = INSERT_OP; old_text = NULL; new_text = op->oldText; break;
-            case UPDATE_OP: old_text = op->newText; new_text = op->oldText; break;
-            /* A split is undone by joining the lines again, and the other way round. */
-            case SPLIT_OP:  type = JOIN_OP;  old_text = op->newText; new_text = op->oldText; break;
-            case JOIN_OP:   type = SPLIT_OP; old_text = op->newText; new_text = op->oldText; break;
-        }
-    }
-
-    long rev = storage_record_edit(d->id, c->user, NULL, is_undo ? "undo" : "redo",
-                                   type, op->position, old_text, new_text);
-    if (rev < 0) {
-        pthread_mutex_unlock(&d->lock);
-        replyf(c, "ERR could not save %s\n", is_undo ? "undo" : "redo");
-        return;
-    }
-    d->rev = rev;
-    /* op only moves between the undo and redo stacks, so its text stays valid. */
-    if (is_undo) undo(d->buf);
-    else redo(d->buf);
-    announce(d, c, rev, type, op->position, old_text, new_text);
-    pthread_mutex_unlock(&d->lock);
+    if (open_to_all && (type == INSERT_OP || type == UPDATE_OP)) learn_words(args);
 }

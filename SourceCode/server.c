@@ -262,7 +262,9 @@ int main(int argc, char **argv) {
     /* Every edit was committed as it happened; closing just checkpoints the
      * write-ahead log. A client thread still mid-command gets a storage error.
      * Documents are not freed because detached threads may still be finishing;
-     * the OS reclaims them on exit. */
+     * the OS reclaims them on exit. Undo histories are saved as they are
+     * now, so they need no catching up when next loaded. */
+    undo_save_all();
     storage_close();
     return 0;
 }

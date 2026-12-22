@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "network.h"
+#include "ot.h"
 #include "tls.h"
 #include "text_buffer.h"
 #include "trie_suggest.h"
@@ -16,7 +17,7 @@
 /*
  * Locking rules (always take locks in this order, never the reverse)
  *   docs_mutex    : the list of open documents.
- *   doc->lock     : one document's text, undo/redo history, rev and recent changes.
+ *   doc->lock     : one document's text, everyone's undo/redo histories, rev and recent changes.
  *                   Edits are saved and broadcast while it is held, so every
  *                   client in the room sees edits in the order they were applied.
  *   clients_mutex : the client list and each client's name, open document and cursor.
@@ -44,6 +45,30 @@ typedef struct {
     char user[USER_NAME_MAX + 1];
 } OpRecord;
 
+/* One change someone can undo (or redo): what undoing it does, where the
+ * text is now. Kept in step with everyone's later changes (undo.c). */
+typedef struct UndoEntry {
+    OtOp op;                        /* INS, DEL, UPD, CINS, CDEL (n characters), SPLIT or JOIN */
+    int n;                          /* CDEL: how many characters */
+    char *text;                     /* INS/UPD: the line it writes; DEL: the line it removes;
+                                       CINS: the characters; CDEL: the characters it removes */
+    char *expect;                   /* UPD: the text the line must have first */
+    long seq;                       /* its row in undo_entries; larger is newer */
+    struct UndoEntry *next;         /* the one before it */
+} UndoEntry;
+
+#define UNDO_MAX 100                /* changes each user can undo, per document */
+
+/* One user's undo and redo lists in one document. */
+typedef struct History {
+    char user[USER_NAME_MAX + 1];
+    UndoEntry *undo, *redo;         /* newest first */
+    int n_undo;
+    int run;                        /* the newest undo entry is typing (1) or deleting (2)
+                                       that the user's next character may join */
+    struct History *next;
+} History;
+
 #define DEFAULT_DOC "default"     /* where every connection starts; never owned */
 #define EVERYONE "everyone"       /* in SHARE; not allowed as a user name */
 
@@ -57,7 +82,9 @@ typedef struct Document {
     long rev;                       /* revision number, +1 per change */
     long load_rev;                  /* rev when loaded; changes before it are not in recent */
     OpRecord *recent;               /* the change that made revision r is at recent[r % OT_WINDOW] */
-    pthread_mutex_t lock;           /* guards owner, everyone, buf, rev and recent */
+    History *histories;             /* each user's undo and redo lists */
+    long undo_seq;                  /* the last UndoEntry.seq given out */
+    pthread_mutex_t lock;           /* guards owner, everyone, buf, rev, recent and histories */
     struct Document *next;
 } Document;
 
@@ -150,6 +177,8 @@ enum { DOC_OPEN, DOC_CREATE, DOC_OPEN_OR_CREATE };
 int valid_name(const char *name, size_t max);
 /* owner: whose it is if it has to be created; NULL for nobody's. */
 Document *get_document(const char *name, int mode, const char *owner, const char **err);
+/* Call fn for every open document (holding the list's lock, not the documents'). */
+void for_each_document(void (*fn)(Document *d));
 /* Replies ERR and changes nothing if c may not read d. */
 void join_document(Client *c, Document *d);
 void open_command(Client *c, const char *name, int mode);
@@ -166,10 +195,29 @@ void share_command(Client *c, const char *args);
 /* ---------- edits.c: changing a document ---------- */
 
 void edit_command(Client *c, int type, char *args, const char *usage, long base_rev);
-void undo_redo_command(Client *c, int is_undo);
+/* Save a change, apply it and tell the room (see edits.c). Caller holds d->lock. */
+long commit_change(Document *d, Client *c, const char *session, const char *source,
+                   OtOp *op, const char *text, int ack, char **old_line);
 /* Tell the room about a change as it was stored. Caller holds d->lock. */
 void announce(Document *d, Client *by, long rev, int type, int pos,
               const char *old_text, const char *new_text);
+
+/* ---------- undo.c: each user's own undo and redo ---------- */
+
+/* All of these: caller holds d->lock. */
+/* c has just made the change op (as applied); old_line is the line before a
+ * DEL, UPD or CDEL, text the characters of a CINS or the line of an INS/UPD. */
+void undo_record(Document *d, Client *c, const OtOp *op, const char *old_line, const char *text);
+/* Move every history entry past a change just applied to d (text: what a CINS inserted). */
+void undo_transform(Document *d, const OtOp *done, const char *text);
+/* Forget everyone's history in d (after RESTORE). */
+void undo_clear(Document *d);
+/* Load d's saved histories, bringing them up to d->rev. */
+void undo_load(Document *d);
+/* UNDO / REDO. Takes d->lock itself. */
+void undo_redo_command(Client *c, int is_undo);
+/* Save every open document's histories as they are now (at shutdown). */
+void undo_save_all(void);
 
 /* ---------- users.c: names, passwords, sessions, cursors ---------- */
 

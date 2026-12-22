@@ -294,7 +294,8 @@ int main(int argc, char **argv) {
     printf("  JOIN <pos>            append line pos+1 to line pos\n");
     printf("  @<rev> <edit>         edit with positions as they were at revision rev; the\n");
     printf("                        server adjusts them for changes made since\n");
-    printf("  UNDO / REDO / GET / PRINT\n");
+    printf("  UNDO / REDO           undo / redo your own last change\n");
+    printf("  GET / PRINT\n");
     printf("  NEW <name>            create a document and switch to it\n");
     printf("  OPEN <name>           switch to an existing document\n");
     printf("  LIST                  list all documents\n");

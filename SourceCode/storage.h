@@ -120,4 +120,28 @@ int storage_restore(int doc_id, const char *user, int target_vid,
                     const StorageEdit *edits, int n_edits,
                     int *saved_vid, long *new_rev);
 
+/* ---- undo histories (see undo.c) ---- */
+
+typedef struct {
+    long seq;                 /* unique per document; larger is newer */
+    const char *user;
+    int redo;                 /* 0: in the undo list, 1: in the redo list */
+    int type, line, col, n;   /* what undoing (redoing) it does; n: characters */
+    const char *text, *expect;
+    long rev;                 /* the revision at which line and col were right */
+} StoredUndo;
+
+int storage_undo_put(int doc_id, const StoredUndo *u);       /* add, or replace by seq; 0 or -1 */
+int storage_undo_delete(int doc_id, long seq);
+int storage_undo_clear(int doc_id);
+/* Replace all of the document's saved entries with these, in one transaction. */
+int storage_undo_replace(int doc_id, const StoredUndo *u, int n);
+/* Call fn for every saved entry, oldest first (fn must not call storage). 0 or -1. */
+int storage_undo_load(int doc_id, void (*fn)(void *arg, const StoredUndo *u), void *arg);
+/* Call fn for every change after revision rev, oldest first, as stored by
+ * storage_record_edit (fn must not call storage). 0 or -1. */
+int storage_changes_since(int doc_id, long rev,
+                          void (*fn)(void *arg, long rev, int type, int pos, const char *old_text, const char *new_text),
+                          void *arg);
+
 #endif

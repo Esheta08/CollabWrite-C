@@ -162,7 +162,7 @@ void restore_command(Client *c, char *args) {
             else insertLine(d->buf, edits[i].pos, edits[i].new_text);
             announce(d, c, d->rev + 1 + i, edits[i].type, edits[i].pos, edits[i].old_text, edits[i].new_text);
         }
-        if (n_edits > 0) clearHistory(d->buf);
+        if (n_edits > 0) undo_clear(d);         /* everyone's: the text has been replaced */
         d->rev = new_rev;
         if (saved)
             broadcast_docf(d, NULL, "RESTORED %s v%d rev %ld (previous text saved as v%d)\n",

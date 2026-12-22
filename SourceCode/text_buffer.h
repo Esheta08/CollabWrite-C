@@ -16,6 +16,8 @@ typedef struct TextBuffer {
     int line_count;
     OperationStack *undoStack;  
     OperationStack *redoStack;  
+    int keep_history;           /* 1 (the default): edits go on undoStack. The server
+                                   sets 0 and keeps each user's history itself (undo.c). */
 } TextBuffer;
 
 TextBuffer* createBuffer();

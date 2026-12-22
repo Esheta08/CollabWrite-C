@@ -21,7 +21,7 @@ HEADERS = $(wildcard $(SRC)/*.h)
 all: server client editor
 
 SERVER_SRC = $(SRC)/server.c $(SRC)/commands.c $(SRC)/clients.c $(SRC)/documents.c $(SRC)/access.c $(SRC)/edits.c \
-             $(SRC)/users.c $(SRC)/versions.c $(SRC)/dictionary.c $(SRC)/storage.c
+             $(SRC)/users.c $(SRC)/versions.c $(SRC)/undo.c $(SRC)/dictionary.c $(SRC)/storage.c
 
 server: $(COMMON) $(SERVER_SRC) build/password.o $(HEADERS)
 	$(CC) $(CFLAGS) $(COMMON) $(SERVER_SRC) build/password.o -o $@ $(LDLIBS) $(SSL_LIBS)
