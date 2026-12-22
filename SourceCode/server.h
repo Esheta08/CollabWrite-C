@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include "network.h"
+#include "tls.h"
 #include "text_buffer.h"
 #include "trie_suggest.h"
 
@@ -72,7 +73,8 @@ typedef struct OutMsg {
 } OutMsg;
 
 typedef struct Client {
-    int sock;
+    int sock;                       /* for shutdown(); I/O goes through conn */
+    Conn conn;                      /* encrypted unless the server runs with -P */
 
     /* Outgoing messages. Every message to this client is queued here and sent
      * by its own writer thread, so no other thread ever waits on this client's
@@ -99,6 +101,9 @@ typedef struct Client {
                                        clients_mutex, so either one is enough to read it. */
     struct Client *next;
 } Client;
+
+/* Encryption for every connection, or NULL with -P (server.c). */
+extern SSL_CTX *g_tls;
 
 /* ---------- clients.c: the client list and sending ---------- */
 

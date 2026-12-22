@@ -16,11 +16,11 @@ jobs:
         target: [test, test-tsan, test-asan]
     steps:
       - uses: actions/checkout@v5
-      - name: Install SQLite and ncurses
+      - name: Install SQLite, ncurses and OpenSSL
         # Retry downloads: Ubuntu's package mirrors occasionally fail for a moment.
         run: |
           sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y libsqlite3-dev libncurses-dev
+          sudo apt-get -o Acquire::Retries=5 install -y libsqlite3-dev libncurses-dev libssl-dev
       - name: Let ThreadSanitizer map its memory
         # Newer kernels randomise addresses more than TSan's fixed layout allows.
         if: matrix.target == 'test-tsan'
@@ -34,5 +34,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
+      - name: OpenSSL
+        # Usually already there; the Makefile finds it with brew --prefix.
+        run: brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
       - name: make test
         run: make test

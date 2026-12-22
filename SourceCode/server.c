@@ -24,10 +24,21 @@
 static const char *g_dict_path = DICT_FILE;
 static const char *g_db_path = DB_FILE;
 static volatile sig_atomic_t g_running = 1;
+SSL_CTX *g_tls;
+
+/* How long a new connection has to set up encryption. */
+#define HANDSHAKE_MS 10000
 
 static void *client_thread(void *arg) {
     Client *c = (Client*)arg;
-    int sock = c->sock;
+
+    if (g_tls && tls_accept(&c->conn, g_tls, HANDSHAKE_MS) < 0) {
+        printf("[SERVER] No encrypted connection with %s: %s\n", c->addr, tls_error());
+        fflush(stdout);
+        remove_client(c);
+        finish_client(c, 0);
+        return NULL;
+    }
 
     int rc = pthread_create(&c->writer, NULL, writer_thread, c);
     if (rc) {
@@ -56,7 +67,7 @@ static void *client_thread(void *arg) {
     int skipping = 0;   /* discarding the rest of an over-long line */
     ssize_t n;
 
-    while ((n = recv(sock, acc + len, sizeof(acc) - 1 - len, 0)) > 0) {
+    while ((n = conn_recv(&c->conn, acc + len, sizeof(acc) - 1 - len)) > 0) {
         len += (size_t)n;
         size_t start = 0;
         char *nl;
@@ -93,24 +104,42 @@ static void on_signal(int sig) {
 }
 
 static void usage(const char *prog) {
-    fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db]\n"
-                    "       %s [-d collabwrite.db] -r <user>   replace a forgotten password and exit\n",
+    fprintf(stderr, "Usage: %s [-w words.txt] [-d collabwrite.db] [-c cert.pem -k key.pem | -P]\n"
+                    "       %s [-d collabwrite.db] -r <user>   replace a forgotten password and exit\n"
+                    "  -c, -k  certificate and key for encryption (default: next to the database,\n"
+                    "          created the first time)\n"
+                    "  -P      don't encrypt connections (passwords and text travel as they are)\n",
             prog, prog);
     exit(2);
 }
 
+/* path with its ".db" ending (if any) replaced by suffix. */
+static char *next_to_db(const char *suffix) {
+    size_t n = strlen(g_db_path);
+    if (n > 3 && strcmp(g_db_path + n - 3, ".db") == 0) n -= 3;
+    char *p = malloc(n + strlen(suffix) + 1);
+    if (!p) exit(1);
+    memcpy(p, g_db_path, n);
+    strcpy(p + n, suffix);
+    return p;
+}
+
 int main(int argc, char **argv) {
     int opt;
-    const char *reset_user = NULL;
-    while ((opt = getopt(argc, argv, "w:d:r:h")) != -1) {
+    const char *reset_user = NULL, *cert_path = NULL, *key_path = NULL;
+    int plain = 0;
+    while ((opt = getopt(argc, argv, "w:d:r:c:k:Ph")) != -1) {
         switch (opt) {
             case 'w': g_dict_path = optarg; break;
             case 'd': g_db_path = optarg; break;
             case 'r': reset_user = optarg; break;
+            case 'c': cert_path = optarg; break;
+            case 'k': key_path = optarg; break;
+            case 'P': plain = 1; break;
             default:  usage(argv[0]);
         }
     }
-    if (optind != argc) usage(argv[0]);
+    if (optind != argc || (plain && (cert_path || key_path)) || (!cert_path != !key_path)) usage(argv[0]);
 
     /* Writing to a client that has disconnected raises SIGPIPE, which would
      * kill the whole server. Ignore it and handle the send() error instead. */
@@ -149,6 +178,16 @@ int main(int argc, char **argv) {
     if (!get_document(DEFAULT_DOC, DOC_OPEN_OR_CREATE, NULL, &err)) {
         fprintf(stderr, "[SERVER] Could not load document '%s': %s\n", DEFAULT_DOC, err);
         return 1;
+    }
+
+    if (plain) {
+        printf("[SERVER] Not encrypting connections (-P)\n");
+    } else {
+        char *cert = cert_path ? NULL : next_to_db("-cert.pem"), *key = key_path ? NULL : next_to_db("-key.pem");
+        g_tls = tls_server_context(cert_path ? cert_path : cert, key_path ? key_path : key);
+        free(cert);
+        free(key);
+        if (!g_tls) return 1;
     }
 
     trie_init();
@@ -192,7 +231,7 @@ int main(int argc, char **argv) {
         Client *c = add_client(csock, peer);
         if (!c) {
             const char *full = "ERR server full\n";
-            send_all(csock, full, strlen(full));
+            if (!g_tls) send_all(csock, full, strlen(full));   /* an encrypted client couldn't read it */
             close(csock);
             continue;
         }

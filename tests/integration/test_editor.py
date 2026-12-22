@@ -6,7 +6,7 @@ DB=SP+"/ed.db"
 for f in (DB, DB+"-wal", DB+"-shm"):
     if os.path.exists(f): os.remove(f)
 shutil.copy("SourceCode/words.txt", SP+"/dict8.txt")
-srv=subprocess.Popen([SERVER,"-d",DB,"-w",SP+"/dict8.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+srv=subprocess.Popen([SERVER,"-P","-d",DB,"-w",SP+"/dict8.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
 for _ in range(100):
     try: socket.create_connection(("127.0.0.1",12345)).close(); time.sleep(.2); break
     except OSError: time.sleep(.1)
@@ -14,7 +14,7 @@ for _ in range(100):
 pid, fd = pty.fork()
 if pid == 0:
     os.environ["TERM"]="xterm-256color"; os.environ["LINES"]="24"; os.environ["COLUMNS"]="100"
-    os.execv("./editor", ["./editor","127.0.0.1","alice","notes"])
+    os.execv("./editor", ["./editor","-P","127.0.0.1","alice","notes"])
 screen=b""
 def pump(t=.6):
     global screen

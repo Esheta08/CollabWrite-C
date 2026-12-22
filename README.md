@@ -14,9 +14,10 @@ demonstrates how real-time editors work under the hood.
 
 ## Build
 
-Requires a C compiler, POSIX threads, SQLite 3 and ncurses (macOS or Linux).
-macOS ships both; on Debian/Ubuntu install them with
-`sudo apt install libsqlite3-dev libncurses-dev`.
+Requires a C compiler, POSIX threads, SQLite 3, ncurses and OpenSSL 3 or later (macOS or Linux).
+macOS ships SQLite and ncurses; get OpenSSL with `brew install openssl` (the Makefile finds it
+through Homebrew). On Debian/Ubuntu install them all with
+`sudo apt install libsqlite3-dev libncurses-dev libssl-dev`.
 
 ```bash
 make            # builds ./server, ./client and ./editor
@@ -54,7 +55,7 @@ GitHub Actions (`.github/workflows/tests.yml`) runs all three variants on Linux 
 Run both from the project root so they find `SourceCode/words.txt`.
 
 ```bash
-./server                    # listens on port 12345
+./server                    # listens on port 12345, encrypted (see below)
 ./server -d notes.db -w SourceCode/words.txt   # pick the database / dictionary
 ./client                    # connects to 127.0.0.1 as a guest
 ./client 127.0.0.1 alice    # connects and logs in as alice
@@ -64,9 +65,29 @@ Run both from the project root so they find `SourceCode/words.txt`.
 
 Stop the server with Ctrl+C.
 
+## Encryption
+
+Connections are encrypted with TLS 1.3, so passwords and text can't be read on the way.
+
+- The first time the server starts, it makes a certificate and its key next to the database
+  (`collabwrite-cert.pem`, and `collabwrite-key.pem` which only you can read) and uses them from
+  then on. `-c cert.pem -k key.pem` uses others instead. At every start it prints the key's
+  fingerprint: `[TLS] Encrypting connections. Key fingerprint: SHA256:...`
+- Nobody vouches for that certificate, so the editor and the client check the server the way SSH
+  does: the first time they connect to an address, they show the server's fingerprint and remember
+  it in `~/.collabwrite/known_servers` (or the file named by `$COLLABWRITE_KNOWN_SERVERS`). Compare
+  it with the one the server printed. From then on a server at that address with another key is
+  refused, in case someone is pretending to be it; the editor stops and saves the changes it
+  hadn't sent to `<document>.unsent-N.txt`. If the server really has a new key (its files were
+  deleted, say), remove its line from `known_servers`. To trust a server before the first
+  connection, add the line yourself: `<ip>:12345 SHA256:...`.
+- `./server -P` doesn't encrypt; then start the editor and the client with `-P` too
+  (`./editor -P 127.0.0.1 alice notes`). Each side says what to do if the other one differs. The
+  tests use `-P`, except `test_tls.py`.
+
 ## Full-screen editor
 
-`./editor [server-ip] [name] [document]` opens a document in the terminal. Everyone's changes
+`./editor [-P] [server-ip] [name] [document]` opens a document in the terminal. Everyone's changes
 appear as they happen; the title bar shows the document, its revision, whether your changes have
 reached the server ("saving..." / "saved") and who else is there, and a letter in the margin
 marks the line each of them is on.
@@ -239,7 +260,7 @@ its leading spaces.
 
 ## Protocol
 
-Each command is one line of text ending in `\n`. Positions are 0-based line numbers, and
+Each command is one line of text ending in `\n`, sent over TLS (or as it is, with `-P`). Positions are 0-based line numbers, and
 columns are 0-based character positions within a line.
 Document names are 1-64 letters, digits, `_`, `-` or `.`.
 
@@ -310,8 +331,10 @@ Text that is not a command is not sent; the client shows completions for its las
 - A document can't be given to another owner, renamed or deleted.
 - Document names are not secret: opening a private one says `ERR no access`, not that it doesn't exist.
 - Whoever runs the server can read everything in its database.
-- Nothing is encrypted on the network, passwords included. Outside a trusted network, connect
-  through something that is, such as an SSH tunnel (`ssh -L 12345:localhost:12345 <server>`, then
-  connect to 127.0.0.1), and don't use a password you use elsewhere.
+- The first connection to a server is trusted without proof, as with SSH: compare the fingerprint
+  shown with the one the server printed. Servers are remembered by IP address and port, so a
+  server that moves to another address is new again.
+- The server's certificate is self-signed; certificates from an authority (Let's Encrypt, say) can
+  be used with `-c`/`-k`, but clients still check the key as above, not the authority.
 - Lines written before user names existed have no author in `BLAME` (shown as `-`).
 

@@ -7,7 +7,7 @@ LOG=open(SP+"/server.log","w+")
 srv=None
 def start():
     global srv
-    srv=subprocess.Popen([SERVER,"-d",DB,"-w",DICT],stdout=LOG,stderr=subprocess.STDOUT)
+    srv=subprocess.Popen([SERVER,"-P","-d",DB,"-w",DICT],stdout=LOG,stderr=subprocess.STDOUT)
     for _ in range(200):
         try: socket.create_connection(("127.0.0.1",12345)).close(); return
         except OSError: time.sleep(.05)
@@ -78,7 +78,7 @@ check("no password in the database", b"-secret" not in blob and b"guess-" not in
 class Term:
     def __init__(self, *argv):
         self.pid,self.fd=pty.fork()
-        if self.pid==0: os.environ["TERM"]="xterm"; os.execv(argv[0],argv)
+        if self.pid==0: os.environ["TERM"]="xterm"; os.execv(argv[0],[argv[0],"-P",*argv[1:]])
         fcntl.ioctl(self.fd,termios.TIOCSWINSZ,struct.pack("HHHH",24,110,0,0)); self.out=b""; self.all=b""
     def pump(self,t=.3):
         end=time.time()+t

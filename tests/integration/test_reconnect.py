@@ -15,7 +15,7 @@ LOG=open(SP+"/server.log","w+")
 srv=None
 def start():
     global srv
-    srv=subprocess.Popen([SERVER,"-d",DB,"-w",DICT],stdout=LOG,stderr=subprocess.STDOUT)
+    srv=subprocess.Popen([SERVER,"-P","-d",DB,"-w",DICT],stdout=LOG,stderr=subprocess.STDOUT)
     for _ in range(200):
         try: socket.create_connection(("127.0.0.1",12345)).close(); return
         except OSError: time.sleep(.05)
@@ -129,7 +129,7 @@ lst.close()
 def editor():
     pid,fd=pty.fork()
     if pid==0:
-        os.environ["TERM"]="xterm"; os.execv("./editor",["./editor","127.0.0.1","alice","trip"])
+        os.environ["TERM"]="xterm"; os.execv("./editor",["./editor","-P","127.0.0.1","alice","trip"])
     fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",24,100,0,0)); return pid,fd
 pid,fd=editor(); screen=b""
 def pump(t=.5):

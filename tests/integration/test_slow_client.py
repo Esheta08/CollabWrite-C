@@ -5,7 +5,7 @@ BIN=SERVER; DB=SP+"/s.db"
 for f in (DB, DB+"-wal", DB+"-shm"):
     if os.path.exists(f): os.remove(f)
 shutil.copy("SourceCode/words.txt", SP+"/dict.txt")
-srv=subprocess.Popen([BIN,"-d",DB,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+srv=subprocess.Popen([BIN,"-P","-d",DB,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
 for _ in range(100):
     try: socket.create_connection(("127.0.0.1",12345)).close(); time.sleep(.2); break
     except OSError: time.sleep(.1)

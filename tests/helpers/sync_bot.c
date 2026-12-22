@@ -11,6 +11,7 @@
  *
  * With BOT_PORT set it connects to that port, and reconnects whenever the
  * connection is lost, as the editor does; it goes on editing meanwhile.
+ * With BOT_TLS set it encrypts its connection (and trusts any server key).
  *
  * Edits as fast as it can, waits until all its edits are acknowledged, prints
  * "DONE" and keeps listening; when stdin closes it prints its copy of the
@@ -18,6 +19,7 @@
  */
 #include "doc_sync.h"
 #include "network.h"
+#include "tls.h"
 #include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,14 +31,16 @@
 #include <unistd.h>
 
 static DocSync d;
-static int sock;
+static int sock = -1;
+static Conn cn;
+static SSL_CTX *tls;
 static char in[1 << 16];
 static size_t inlen;
 static int resyncs, dropped, loads, splits, joins, reconnects, lost, silent;
 static const char *name, *docn, *bot_port;
 static int cline, cursor;          /* typist modes: the cursor's line and column */
 
-static void sendl(const char *s) { send_all(sock, s, strlen(s)); }
+static void sendl(const char *s) { conn_send_all(&cn, s, strlen(s)); }
 
 /* A connection can die without either end being told. Like the editor, ask
  * something regularly and give up on a server that stays silent. */
@@ -51,7 +55,7 @@ static long now_ms(void) {
 }
 
 static void hang_up(void) {
-    close(sock);
+    conn_close(&cn);
     sock = -1;
     inlen = 0;
     sync_disconnected(&d);
@@ -64,7 +68,14 @@ static int dial(void) {
     a.sin_family = AF_INET;
     a.sin_port = htons((unsigned short)(bot_port ? atoi(bot_port) : PORT));
     inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-    if (connect(sock, (struct sockaddr *)&a, sizeof a) == 0) return 0;
+    if (connect(sock, (struct sockaddr *)&a, sizeof a) == 0) {
+        conn_attach(&cn, sock);
+        if (!tls || tls_client_handshake(&cn, tls, 5000) == 0) return 0;
+        fprintf(stderr, "handshake: %s\n", tls_error());
+        conn_close(&cn);
+        sock = -1;
+        return -1;
+    }
     close(sock);
     sock = -1;
     return -1;
@@ -77,6 +88,8 @@ static void reconnect(void) {
     sendl(b);
     reconnects++;
 }
+
+static void take(ssize_t r);
 
 static int pump(int ms) {
     if (sock < 0) {
@@ -91,13 +104,23 @@ static int pump(int ms) {
     }
     struct pollfd f = { sock, POLLIN, 0 };
     if (poll(&f, 1, ms) <= 0) return 0;
-    ssize_t r = recv(sock, in + inlen, sizeof(in) - 1 - inlen, 0);
-    if (r <= 0 && bot_port && loads >= 2) {
-        hang_up();
-        return 0;
+    /* Read until nothing is left: encrypted data can wait inside OpenSSL,
+     * where poll() doesn't see it. */
+    for (;;) {
+        ssize_t r = conn_recv_nowait(&cn, in + inlen, sizeof(in) - 1 - inlen);
+        if (r == CONN_AGAIN) return 1;
+        if (r <= 0 && bot_port && loads >= 2) {
+            hang_up();
+            return 0;
+        }
+        if (r <= 0) { fprintf(stderr, "disconnected\n"); exit(2); }
+        last_heard = now_ms();
+        take(r);
     }
-    last_heard = now_ms();
-    if (r <= 0) { fprintf(stderr, "disconnected\n"); exit(2); }
+}
+
+/* Handle the r bytes just read into in. */
+static void take(ssize_t r) {
     inlen += (size_t)r;
     size_t st = 0;
     char *nl;
@@ -112,7 +135,6 @@ static int pump(int ms) {
     }
     memmove(in, in + st, inlen - st);
     inlen -= st;
-    return 1;
 }
 
 static void flush_out(void) {
@@ -171,6 +193,8 @@ int main(int argc, char **argv) {
     char typist = (argc >= 7 && (write || strcmp(argv[5], "type") == 0)) ? argv[6][0] : 0;
 
     signal(SIGPIPE, SIG_IGN);
+    conn_init(&cn);
+    if (getenv("BOT_TLS") && !(tls = tls_client_context())) return 1;
     if (dial() < 0) { perror("connect"); return 1; }
     sync_init(&d);
     sync_follow_cursor(&d, &cline, &cursor);
@@ -201,6 +225,6 @@ int main(int argc, char **argv) {
            splits, joins, reconnects, lost, silent);
     for (int i = 0; i < d.n; i++) printf("%s\n", d.lines[i]);
     sync_free(&d);
-    close(sock);
+    conn_close(&cn);
     return 0;
 }

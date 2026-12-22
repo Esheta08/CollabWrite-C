@@ -14,7 +14,7 @@ import shutil; shutil.copy("SourceCode/words.txt", SP+"/dict.txt")
 srv=None; logs=[]
 def start():
     global srv
-    srv=subprocess.Popen([SERVER,"-d",DB,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    srv=subprocess.Popen([SERVER,"-P","-d",DB,"-w",SP+"/dict.txt"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
     for _ in range(100):
         try: socket.create_connection(("127.0.0.1",12345)).close(); return
         except OSError: time.sleep(.1)

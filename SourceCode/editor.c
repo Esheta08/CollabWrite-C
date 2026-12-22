@@ -1,8 +1,9 @@
 /*
  * CollabWrite full-screen editor (ncurses).
  *
- *   ./editor [server-ip] [user-name] [document]
+ *   ./editor [-P] [server-ip] [user-name] [document]
  *
+ * Connections are encrypted; -P connects to a server started with -P instead.
  * Keeps its own copy of the document (doc_sync.c), so typing is instant and
  * other people's changes appear as they happen. One thread: poll() waits for
  * either a key press or data from the server.
@@ -27,6 +28,7 @@
 #include "doc_sync.h"
 #include "network.h"
 #include "password.h"
+#include "tls.h"
 
 #define MAX_LINE 4000          /* longest line the editor will build */
 #define MAX_USERS 64
@@ -54,9 +56,15 @@ static enum {
     ONLINE,
     OFFLINE,                           /* waiting until retry_at to try again */
     CONNECTING,                        /* connect() in progress */
+    HANDSHAKING,                       /* setting up encryption */
     RESUMING                           /* connected; waiting for the document */
 } conn = ONLINE;
 static int sock = -1;
+static Conn cn;                        /* sock, encrypted unless -P */
+static SSL_CTX *tls;                   /* NULL with -P */
+static int hs_want_write;              /* what the handshake waits for */
+static const char *server_ip;
+static char key_problem[4096];         /* the server's key changed: we stop */
 static int conn_failed;                /* a send failed: noticed by the main loop */
 static struct sockaddr_in server_addr;
 static char session[33];               /* random id, so the server recognises us again */
@@ -120,13 +128,13 @@ static void send_line(const char *fmt, ...) {
     va_end(ap);
     if (n < 0 || n >= (int)sizeof(buf) - 1) return;
     buf[n++] = '\n';
-    if ((conn == ONLINE || conn == RESUMING) && send_all(sock, buf, (size_t)n) < 0) conn_failed = 1;
+    if ((conn == ONLINE || conn == RESUMING) && conn_send_all(&cn, buf, (size_t)n) < 0) conn_failed = 1;
 }
 
 static void send_edits(void) {
     char *out = sync_take_outgoing(&doc);
     if (!out) return;
-    if (send_all(sock, out, strlen(out)) < 0) conn_failed = 1;
+    if (conn_send_all(&cn, out, strlen(out)) < 0) conn_failed = 1;
     free(out);
 }
 
@@ -208,6 +216,8 @@ static void ov_begin(const char *title, int expect) {
 
 /* ---------- losing and regaining the connection ---------- */
 
+static void tcp_connected(void);
+
 static void make_session_id(void) {
     unsigned char r[16];
     int fd = open("/dev/urandom", O_RDONLY);
@@ -219,14 +229,8 @@ static void make_session_id(void) {
     for (size_t i = 0; i < sizeof(r); i++) snprintf(session + 2 * i, 3, "%02x", r[i]);
 }
 
-/* A server that stops reading must not freeze the editor for long. */
-static void limit_send_time(void) {
-    struct timeval tv = { 3, 0 };
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
 static void retry_later(void) {
-    if (sock >= 0) close(sock);
+    conn_close(&cn);
     sock = -1;
     conn = OFFLINE;
     conn_failed = 0;
@@ -258,9 +262,25 @@ static void connection_lost(void) {
     retry_later();
 }
 
+/* Compare the server's key with the one remembered for it. 0 to go on;
+ * -1 if it changed (key_problem says what to do). */
+static int check_server_key(char *note, size_t note_size) {
+    char fp[TLS_FINGERPRINT_LEN + 1], file[1024] = "~/.collabwrite/known_servers";
+    note[0] = '\0';
+    int t = tls_check_server(&cn, server_ip, PORT, fp, file, sizeof(file));
+    if (t == TRUST_NEW)
+        snprintf(note, note_size, "First connection to %s: its key %s is remembered in %s", server_ip, fp, file);
+    if (t == TRUST_CHANGED)
+        snprintf(key_problem, sizeof(key_problem),
+                 "The server at %s:%d has a different key than before (now %s).\n"
+                 "Someone may be pretending to be it, so the editor stopped.\n"
+                 "If its owner really made a new key, remove the line for %s:%d from %s and start again.\n",
+                 server_ip, PORT, fp, server_ip, PORT, file);
+    return t == TRUST_CHANGED || t == TRUST_ERROR ? -1 : 0;
+}
+
+/* Connected (and encrypted): ask for our document again. */
 static void connected(void) {
-    fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) & ~O_NONBLOCK);
-    limit_send_time();
     conn = RESUMING;
     resume_sent = 0;
     last_heard = time(NULL);
@@ -275,20 +295,51 @@ static void connected(void) {
 static void start_connecting(void) {
     attempt_started = time(NULL);
     sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0 || fcntl(sock, F_SETFL, O_NONBLOCK) < 0) {
+    if (sock < 0) {
         retry_later();
         return;
     }
-    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) == 0) connected();
+    conn_attach(&cn, sock);            /* non-blocking from here on */
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) == 0) tcp_connected();
     else if (errno == EINPROGRESS) conn = CONNECTING;
     else retry_later();
+}
+
+/* Encryption set up a step further. */
+static void continue_handshake(void) {
+    int r = tls_handshake_step(&cn, &hs_want_write);
+    if (r < 0) {
+        retry_later();
+        return;
+    }
+    if (r == 0) return;
+    char note[1200];
+    if (check_server_key(note, sizeof(note)) < 0) {
+        retry_later();
+        return;
+    }
+    if (note[0]) set_status("%s", note);
+    connected();
+}
+
+static void tcp_connected(void) {
+    if (!tls) {
+        connected();
+        return;
+    }
+    if (tls_client_start(&cn, tls) < 0) {
+        retry_later();
+        return;
+    }
+    conn = HANDSHAKING;
+    continue_handshake();
 }
 
 static void finish_connecting(void) {
     int err = 0;
     socklen_t len = sizeof(err);
     if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err) retry_later();
-    else connected();
+    else tcp_connected();
 }
 
 /* Called about four times a second. */
@@ -297,7 +348,7 @@ static void check_connection(void) {
     if (conn_failed) connection_lost();
     else if (conn == ONLINE && now - last_heard > SILENCE_LIMIT) connection_lost();
     else if (conn == OFFLINE && now >= retry_at) start_connecting();
-    else if (conn == CONNECTING && now - attempt_started > 5) retry_later();
+    else if ((conn == CONNECTING || conn == HANDSHAKING) && now - attempt_started > 5) retry_later();
     else if (conn == RESUMING && now - last_heard > SILENCE_LIMIT) connection_lost();
 }
 
@@ -695,8 +746,22 @@ static void handle_server_line(char *raw) {
     }
 }
 
+static int read_some(void);
+
+/* Everything that has arrived, then 0; -1 if the connection is gone. */
 static int read_server(void) {
-    ssize_t r = recv(sock, inbuf + inlen, sizeof(inbuf) - 1 - inlen, 0);
+    for (;;) {
+        int r = read_some();
+        if (r <= 0) return r;
+    }
+}
+
+/* 1 after handling what one read brought, 0 when nothing is waiting, -1 when
+ * the connection is gone. Encrypted data can wait inside OpenSSL where poll()
+ * doesn't see it, so read_server reads until nothing is left. */
+static int read_some(void) {
+    ssize_t r = conn_recv_nowait(&cn, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
+    if (r == CONN_AGAIN) return 0;
     if (r <= 0) return -1;
     last_heard = time(NULL);
     inlen += (size_t)r;
@@ -710,7 +775,7 @@ static int read_server(void) {
     memmove(inbuf, inbuf + start, inlen - start);
     inlen -= start;
     if (inlen == sizeof(inbuf) - 1) inlen = 0;   /* absurdly long line: drop it */
-    return 0;
+    return 1;
 }
 
 /* ---------- drawing ---------- */
@@ -994,11 +1059,29 @@ static int handle_key(int ch) {
 /* ---------- main ---------- */
 
 int main(int argc, char **argv) {
+    int opt, plain = 0;
+    while ((opt = getopt(argc, argv, "Ph")) != -1) {
+        if (opt == 'P') plain = 1;
+        else {
+            fprintf(stderr, "Usage: %s [-P] [server-ip] [user-name] [document]\n"
+                            "  -P  connect without encryption (to a server started with -P)\n", argv[0]);
+            return 2;
+        }
+    }
+    argc -= optind - 1;
+    argv += optind - 1;
     const char *ip = argc >= 2 ? argv[1] : "127.0.0.1";
     const char *name = argc >= 3 ? argv[2] : NULL;
     want_doc = argc >= 4 ? argv[3] : NULL;
+    server_ip = ip;
 
     signal(SIGPIPE, SIG_IGN);
+    conn_init(&cn);
+    cn.send_timeout_ms = 3000;         /* a server that stops reading mustn't freeze us for long */
+    if (!plain && !(tls = tls_client_context())) {
+        fprintf(stderr, "Could not set up encryption: %s\n", tls_error());
+        return 1;
+    }
     sock = socket(AF_INET, SOCK_STREAM, 0);
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(PORT);
@@ -1010,7 +1093,19 @@ int main(int argc, char **argv) {
         perror("connect");
         return 1;
     }
-    limit_send_time();
+    conn_attach(&cn, sock);
+    char first_note[1200] = "";
+    if (tls) {
+        if (tls_client_handshake(&cn, tls, 10000) < 0) {
+            fprintf(stderr, "Could not set up an encrypted connection (%s).\n"
+                            "If the server was started with -P, start the editor with -P too.\n", tls_error());
+            return 1;
+        }
+        if (check_server_key(first_note, sizeof(first_note)) < 0) {
+            fputs(key_problem[0] ? key_problem : "The server sent no usable certificate.\n", stderr);
+            return 1;
+        }
+    }
     last_heard = time(NULL);
     make_session_id();
     sync_init(&doc);
@@ -1042,7 +1137,8 @@ int main(int argc, char **argv) {
         init_pair(3, COLOR_BLACK, COLOR_WHITE);    /* hint bar */
         init_pair(4, COLOR_WHITE, COLOR_BLUE);     /* overlay */
     }
-    set_status("Connected to %s. Ctrl+G for help.", ip);
+    if (first_note[0]) set_status("%s", first_note);
+    else set_status("Connected to %s%s. Ctrl+G for help.", ip, tls ? "" : " (not encrypted)");
 
     int quit = 0;
     time_t last_who = time(NULL);
@@ -1061,13 +1157,17 @@ int main(int argc, char **argv) {
         }
         draw();
 
-        struct pollfd fds[2] = { { 0, POLLIN, 0 }, { sock, conn == CONNECTING ? POLLOUT : POLLIN, 0 } };
+        short want = conn == CONNECTING || (conn == HANDSHAKING && hs_want_write) ? POLLOUT : POLLIN;
+        struct pollfd fds[2] = { { 0, POLLIN, 0 }, { sock, want, 0 } };
         if (poll(fds, 2, 250) < 0 && errno != EINTR) break;
         if (conn == CONNECTING) {
             if (fds[1].revents) finish_connecting();
+        } else if (conn == HANDSHAKING) {
+            if (fds[1].revents) continue_handshake();
         } else if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (read_server() < 0) connection_lost();
         }
+        if (key_problem[0]) break;     /* see below */
         int ch;
         while (!quit && (ch = getch()) != ERR) quit = handle_key(ch);
     }
@@ -1082,9 +1182,19 @@ int main(int argc, char **argv) {
 
     endwin();
     int unsent = sync_busy(&doc);
+    if (key_problem[0]) {
+        /* Reconnecting found a server with another key. Keep what wasn't sent. */
+        char path[128];
+        fputs(key_problem, stderr);
+        if (unsent && save_copy(path, sizeof(path)) == 0)
+            fprintf(stderr, "Your copy of '%s' with the changes not sent is in %s\n", docname, path);
+        else if (unsent) fprintf(stderr, "Your last changes could not be sent or saved.\n");
+        conn_close(&cn);
+        return 1;
+    }
     if (conn != ONLINE || conn_failed) fprintf(stderr, "Disconnected from server.\n");
     if (unsent) fprintf(stderr, "Note: your last changes may not have reached the server.\n");
-    if (sock >= 0) close(sock);
+    conn_close(&cn);
     password_wipe(password, sizeof(password));
     sync_free(&doc);
     ov_clear();

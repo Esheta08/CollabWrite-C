@@ -33,6 +33,8 @@ Client *add_client(int sock, const char *addr) {
         return NULL;
     }
     c->sock = sock;
+    conn_init(&c->conn);
+    conn_attach(&c->conn, sock);
     pthread_mutex_init(&c->out_lock, NULL);
     pthread_cond_init(&c->out_cond, NULL);
     snprintf(c->addr, sizeof(c->addr), "%s", addr);
@@ -66,6 +68,7 @@ static void destroy_client(Client *c) {
         m = next;
     }
     pthread_mutex_destroy(&c->out_lock);
+    pthread_mutex_destroy(&c->conn.lock);
     pthread_cond_destroy(&c->out_cond);
     free(c);
 }
@@ -123,7 +126,7 @@ void *writer_thread(void *arg) {
         pthread_mutex_unlock(&c->out_lock);
         if (!m) break;                       /* closed and nothing left */
 
-        int rc = send_all(c->sock, m->data, m->len);
+        int rc = conn_send_all(&c->conn, m->data, m->len);
         free(m);
         if (rc < 0) {
             pthread_mutex_lock(&c->out_lock);
@@ -188,6 +191,6 @@ void finish_client(Client *c, int writer_started) {
     pthread_cond_signal(&c->out_cond);
     pthread_mutex_unlock(&c->out_lock);
     if (writer_started) pthread_join(c->writer, NULL);
-    close(c->sock);
+    conn_close(&c->conn);
     destroy_client(c);
 }

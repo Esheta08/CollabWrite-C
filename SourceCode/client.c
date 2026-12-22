@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "network.h"
+#include "tls.h"
 #include "trie_suggest.h"
 
 #ifndef DICT_FILE
@@ -21,6 +22,7 @@
 #define PASSWORD_LEN 160
 
 static int sockfd;
+static Conn cn;                 /* sockfd, encrypted unless -P */
 static int use_local_suggestions = 1;
 
 /* Commands the server understands. Anything else is not sent. */
@@ -103,7 +105,7 @@ static void login(const char *name) {
     login_state = LOGIN_WAITING;
     pthread_mutex_unlock(&login_mutex);
     int n = snprintf(msg, sizeof(msg), "LOGIN %s\n", name);
-    send_all(sockfd, msg, (size_t)n);
+    conn_send_all(&cn, msg, (size_t)n);
 
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
@@ -118,7 +120,7 @@ static void login(const char *name) {
     snprintf(prompt, sizeof(prompt), "Password for %s: ", name);
     if (read_hidden(prompt, pw, sizeof(pw)) < 0) return;
     n = snprintf(msg, sizeof(msg), "LOGIN %s %s\n", name, pw);
-    send_all(sockfd, msg, (size_t)n);
+    conn_send_all(&cn, msg, (size_t)n);
     memset(msg, 0, sizeof(msg));
     memset(pw, 0, sizeof(pw));
 }
@@ -135,7 +137,7 @@ static void set_password(int change) {
     }
     int n = change ? snprintf(msg, sizeof(msg), "PASSWD %s %s\n", old, pw)
                    : snprintf(msg, sizeof(msg), "REGISTER %s\n", pw);
-    send_all(sockfd, msg, (size_t)n);
+    conn_send_all(&cn, msg, (size_t)n);
     memset(msg, 0, sizeof(msg));
 }
 
@@ -145,7 +147,7 @@ static void *recv_thread(void *arg) {
     char line[128];             /* the line being received, cut short if long */
     size_t len = 0;
     ssize_t n;
-    while ((n = recv(sockfd, buf, sizeof(buf) - 1, 0)) > 0) {
+    while ((n = conn_recv(&cn, buf, sizeof(buf) - 1)) > 0) {
         buf[n] = '\0';
         printf("\n[SERVER] %s", buf);
         fflush(stdout);
@@ -219,6 +221,17 @@ static void load_local_dictionary(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    int opt, plain = 0;
+    while ((opt = getopt(argc, argv, "Ph")) != -1) {
+        if (opt == 'P') plain = 1;
+        else {
+            fprintf(stderr, "Usage: %s [-P] [server-ip] [user-name]\n"
+                            "  -P  connect without encryption (to a server started with -P)\n", argv[0]);
+            return 2;
+        }
+    }
+    argc -= optind - 1;
+    argv += optind - 1;
     const char *server_ip = (argc >= 2) ? argv[1] : "127.0.0.1";
     const char *user_name = (argc >= 3) ? argv[2] : NULL;
 
@@ -243,10 +256,34 @@ int main(int argc, char **argv) {
         perror("connect");
         return 1;
     }
+    conn_init(&cn);
+    conn_attach(&cn, sockfd);
+    if (!plain) {
+        SSL_CTX *tls = tls_client_context();
+        if (!tls || tls_client_handshake(&cn, tls, 10000) < 0) {
+            fprintf(stderr, "Could not set up an encrypted connection (%s).\n"
+                            "If the server was started with -P, start the client with -P too.\n", tls_error());
+            return 1;
+        }
+        char fp[TLS_FINGERPRINT_LEN + 1], file[1024] = "~/.collabwrite/known_servers";
+        int trust = tls_check_server(&cn, server_ip, PORT, fp, file, sizeof(file));
+        if (trust == TRUST_CHANGED) {
+            fprintf(stderr, "The server at %s:%d has a different key than before (now %s).\n"
+                            "Someone may be pretending to be it, so the client stopped.\n"
+                            "If its owner really made a new key, remove the line for %s:%d from %s and start again.\n",
+                    server_ip, PORT, fp, server_ip, PORT, file);
+            return 1;
+        }
+        if (trust == TRUST_ERROR) {
+            fprintf(stderr, "The server sent no usable certificate.\n");
+            return 1;
+        }
+        if (trust == TRUST_NEW) printf("First connection to %s: its key %s is remembered in %s\n", server_ip, fp, file);
+    }
 
     load_local_dictionary(DICT_FILE);
 
-    printf("Connected to server %s:%d\n", server_ip, PORT);
+    printf("Connected to server %s:%d%s\n", server_ip, PORT, plain ? " (not encrypted)" : " (encrypted)");
     printf("\nCommands:\n");
     printf("  INS <pos> <text>      insert line at pos (0-based)\n");
     printf("  DEL <pos>             delete line at pos\n");
@@ -323,12 +360,13 @@ int main(int argc, char **argv) {
 
         size_t len = strlen(line);
         line[len] = '\n';  /* send command and newline in one write */
-        if (send_all(sockfd, line, len + 1) < 0) {
+        if (conn_send_all(&cn, line, len + 1) < 0) {
             perror("send");
             break;
         }
     }
 
-    close(sockfd);
+    /* The receiving thread may be reading: don't free the connection under it. */
+    shutdown(sockfd, SHUT_RDWR);
     return 0;
 }
