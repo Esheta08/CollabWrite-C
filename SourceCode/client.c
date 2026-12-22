@@ -28,7 +28,7 @@ static int use_local_suggestions = 1;
 /* Commands the server understands. Anything else is not sent. */
 static const char *SERVER_COMMANDS[] = {
     "INS", "DEL", "UPD", "CINS", "CDEL", "SPLIT", "JOIN", "UNDO", "REDO", "SNAP", "GET", "PRINT",
-    "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "REGISTER", "PASSWD", "CLAIM", "SHARE", "SHARES", "WHO", "CURSOR", "BLAME",
+    "NEW", "OPEN", "LIST", "HISTORY", "LOGIN", "REGISTER", "PASSWD", "CLAIM", "SHARE", "SHARES", "GIVE", "RENAME", "DELETE", "WHO", "CURSOR", "BLAME",
     "VERSIONS", "DIFF", "RESTORE",
     "AUTOCOMPLETE", "AUTOCORRECT", NULL
 };
@@ -306,6 +306,9 @@ int main(int argc, char **argv) {
     printf("  SHARE <user|everyone> <none|read|edit>   who may open your document\n");
     printf("  SHARES                who may open this document\n");
     printf("  CLAIM                 become the owner of a document without one\n");
+    printf("  GIVE <user>           make someone else the owner (you can still edit)\n");
+    printf("  RENAME <name>         give your document a new name\n");
+    printf("  DELETE <name>         delete your document (name the open one, to be sure)\n");
     printf("  WHO                   who is in this document and which line they are on\n");
     printf("  CURSOR <line>         tell others which line you are on\n");
     printf("  BLAME                 who last changed each line, and when\n");

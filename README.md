@@ -162,6 +162,17 @@ Every edit is saved before it is shown to anyone, so documents survive a server 
 - `SHARES` shows who may do what. `LIST` leaves out documents you can't open.
 - `CLAIM` makes you the owner of a document that has none. The first to ask gets it, and others can
   still edit it until you change that with `SHARE everyone none`.
+- The owner can also:
+  - `RENAME <new name>`: everyone in the document gets `RENAMED <old> <new>`, and the editor carries
+    on under the new name. History, versions, sharing and undo go with it, and the old name is free.
+  - `GIVE <user>`: makes someone with a password the owner. You keep the right to edit, as if
+    shared with `SHARE <you> edit`, which the new owner can change.
+  - `DELETE <name>`: deletes the open document with its history, versions, sharing and undo
+    histories. You have to type its name, so as not to delete the wrong one. Everyone in it gets
+    `DELETED <name> <user>`, and their editors move to `default` (saving unsent changes to a file,
+    as below). There is no way to get a deleted document back.
+  - A document without an owner has to be claimed (`CLAIM`) before it can be renamed or deleted, and
+    `default` never can be.
 - Changes apply at once, also to people who have the document open: no edit of theirs is accepted
   after it. The editor shows "READ ONLY" or "NO ACCESS". If it still had unsent changes, it
   saves your copy as `<document>.unsent-1.txt` in the current folder.
@@ -309,6 +320,9 @@ Document names are 1-64 letters, digits, `_`, `-` or `.`.
 | `SHARE <user\|everyone> <none\|read\|edit>` | `SHARED <document> <user> <level>` (owner only). Clients in the document whose access changes get `ACCESS <none\|read\|edit> <document>`; after `none` they receive nothing more about it and must `OPEN` another |
 | `SHARES` | `SHARES <count>` then one `<user> <owner\|edit\|read\|none>` per line |
 | `CLAIM` | `CLAIMED <document>` and `ACCESS owner <document>` |
+| `RENAME <name>` | `RENAMED <old> <new>` to clients in the document (owner only) |
+| `GIVE <user>` | `GAVE <document> <user>` (owner only); the new owner gets `ACCESS owner <document>`, you `ACCESS edit <document>` |
+| `DELETE <name>` | `DELETED <name> <user>` to clients in the document (owner only, the open document), who then have no access; you then get `OPENED default ...` |
 | `SESSION <id>` | `SESSION ok`. Names this editor session (1-64 letters, digits, `_`, `-`, `.`; use a random one). Any older connection with the same id is closed, and its edits are no longer accepted |
 | `RESUME` | `RESUME <rev>`, then the document as for `GET`. `<rev>` is the revision of this session's last `@<rev>` edit in this document (0 if none), so a client that lost its connection can tell whether its last edit was applied. Also works after a server restart |
 | `WHO` | `USERS <count>` then one `<user> line <n>` per person in the document |
@@ -350,7 +364,7 @@ Text that is not a command is not sent; the client shows completions for its las
   are saved as they are.
 - `DIFF` refuses very large changes (over about 4 million line pairs after skipping the common
   beginning and end); `RESTORE` then replaces every line instead.
-- A document can't be given to another owner, renamed or deleted.
+- A deleted document is gone for good: there is no bin to restore it from.
 - Document names are not secret: opening a private one says `ERR no access`, not that it doesn't exist.
 - Whoever runs the server can read everything in its database.
 - The first connection to a server is trusted without proof, as with SSH: compare the fingerprint

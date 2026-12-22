@@ -21,6 +21,7 @@
 
 /* Caller holds d->lock. */
 static int access_level(const Document *d, const char *user, int verified) {
+    if (d->deleted) return ACCESS_NONE;
     if (verified && d->owner[0] && strcmp(d->owner, user) == 0) return ACCESS_OWNER;
     int shared = verified ? storage_get_share(d->id, user) : ACCESS_NONE;
     return shared > d->everyone ? shared : d->everyone;
@@ -62,9 +63,14 @@ int may(const Client *c, int level) {
 /* The same, replying with an error if not. */
 int require_access(Client *c, int level) {
     if (may(c, level)) return 1;
-    if (!may(c, ACCESS_READ)) replyf(c, "ERR no access to '%s'\n", c->doc->name);
-    else if (level == ACCESS_EDIT) replyf(c, "ERR you can only read '%s'\n", c->doc->name);
-    else replyf(c, "ERR only the owner of '%s' can do that\n", c->doc->name);
+    /* RENAME changes the name holding clients_mutex: callers needn't hold d->lock. */
+    char name[DOC_NAME_MAX + 1];
+    pthread_mutex_lock(&clients_mutex);
+    snprintf(name, sizeof(name), "%s", c->doc->name);
+    pthread_mutex_unlock(&clients_mutex);
+    if (!may(c, ACCESS_READ)) replyf(c, "ERR no access to '%s'\n", name);
+    else if (level == ACCESS_EDIT) replyf(c, "ERR you can only read '%s'\n", name);
+    else replyf(c, "ERR only the owner of '%s' can do that\n", name);
     return 0;
 }
 
@@ -120,6 +126,31 @@ void share_command(Client *c, const char *args) {
             if (everyone) d->everyone = level;
             refresh_access(d);
             replyf(c, "SHARED %s %s %s\n", d->name, who, what);
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+}
+
+/* GIVE <user>: make someone else the owner. The old owner may still edit. */
+void give_command(Client *c, const char *user) {
+    Document *d = c->doc;
+    PasswordHash unused;
+    if (!valid_name(user, USER_NAME_MAX)) {
+        replyf(c, "ERR usage: GIVE <user>\n");
+        return;
+    }
+    pthread_mutex_lock(&d->lock);
+    if (require_access(c, ACCESS_OWNER)) {
+        if (strcmp(user, d->owner) == 0)
+            replyf(c, "ERR '%s' is already yours\n", d->name);
+        else if (storage_get_password(user, &unused) != 1)   /* else whoever registers it first gets it */
+            replyf(c, "ERR '%s' has no password yet: they need to REGISTER first\n", user);
+        else if (storage_give_doc(d->id, d->owner, user) < 0)
+            replyf(c, "ERR storage error\n");
+        else {
+            snprintf(d->owner, sizeof(d->owner), "%s", user);
+            replyf(c, "GAVE %s %s\n", d->name, user);
+            refresh_access(d);
         }
     }
     pthread_mutex_unlock(&d->lock);

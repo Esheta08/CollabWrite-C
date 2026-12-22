@@ -109,6 +109,7 @@ enum {
     ST_CUR_VID, ST_NEXT_VID, ST_INSERT_VERSION, ST_SET_CUR_VID, ST_GET_VERSION, ST_VERSIONS,
     ST_LAST_SESSION_REV, ST_GET_PASSWORD, ST_SET_PASSWORD,
     ST_GET_OWNER, ST_SET_OWNER, ST_SET_EVERYONE, ST_GET_SHARE, ST_SET_SHARE, ST_REMOVE_SHARE, ST_LIST_SHARES,
+    ST_RENAME_DOC, ST_DELETE_DOC, ST_GIVE_DOC,
     ST_UNDO_PUT, ST_UNDO_DELETE, ST_UNDO_CLEAR, ST_UNDO_LOAD, ST_CHANGES_SINCE,
     ST_COUNT
 };
@@ -149,6 +150,9 @@ static const char *SQL[ST_COUNT] = {
                        " UNION ALL SELECT 1, 'everyone', everyone FROM documents WHERE id = ?1"
                        " UNION ALL SELECT 2, user, level FROM shares WHERE doc_id = ?1"
                        " ORDER BY 1, 2",
+    [ST_RENAME_DOC]  = "UPDATE documents SET name = ?2 WHERE id = ?1",
+    [ST_DELETE_DOC]  = "DELETE FROM documents WHERE id = ?1",
+    [ST_GIVE_DOC]    = "UPDATE documents SET owner = ?3 WHERE id = ?1 AND owner = ?2",
     [ST_UNDO_PUT]    = "INSERT OR REPLACE INTO undo_entries(doc_id, seq, user, redo, type, line, col, n, text, expect, rev)"
                        " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     [ST_UNDO_DELETE] = "DELETE FROM undo_entries WHERE doc_id = ?1 AND seq = ?2",
@@ -613,6 +617,65 @@ int storage_set_everyone(int doc_id, int level) {
 int storage_set_share(int doc_id, const char *user, int level) {
     if (level == ACCESS_NONE) return access_change(ST_REMOVE_SHARE, doc_id, user, -1);
     return access_change(ST_SET_SHARE, doc_id, user, level);
+}
+
+int storage_rename_doc(int doc_id, const char *name) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_RENAME_DOC);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_text(s, 2, name, -1, SQLITE_TRANSIENT);
+        int r = sqlite3_step(s);
+        if (r == SQLITE_DONE && sqlite3_changes(db) == 1) rc = 1;
+        else if ((r & 0xff) == SQLITE_CONSTRAINT) rc = 0;      /* the name is taken */
+        sqlite3_reset(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_delete_doc(int doc_id) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db) {
+        sqlite3_stmt *s = prep(ST_DELETE_DOC);
+        sqlite3_bind_int(s, 1, doc_id);
+        rc = step_one_row(s);
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
+}
+
+int storage_give_doc(int doc_id, const char *from, const char *to) {
+    pthread_mutex_lock(&db_mutex);
+    int rc = -1;
+    if (db && exec("BEGIN IMMEDIATE;") == 0) {
+        sqlite3_stmt *s = prep(ST_GIVE_DOC);
+        sqlite3_bind_int(s, 1, doc_id);
+        sqlite3_bind_text(s, 2, from, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 3, to, -1, SQLITE_TRANSIENT);
+        rc = step_one_row(s);
+        if (rc == 0) {                  /* an owner needs no share; the old one may still edit */
+            s = prep(ST_REMOVE_SHARE);
+            sqlite3_bind_int(s, 1, doc_id);
+            sqlite3_bind_text(s, 2, to, -1, SQLITE_TRANSIENT);
+            rc = step_done(s);
+        }
+        if (rc == 0) {
+            s = prep(ST_SET_SHARE);
+            sqlite3_bind_int(s, 1, doc_id);
+            sqlite3_bind_text(s, 2, from, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(s, 3, ACCESS_EDIT);
+            rc = step_done(s);
+        }
+        if (rc < 0 || exec("COMMIT;") < 0) {
+            rollback();
+            rc = -1;
+        }
+    }
+    pthread_mutex_unlock(&db_mutex);
+    return rc;
 }
 
 int storage_get_share(int doc_id, const char *user) {

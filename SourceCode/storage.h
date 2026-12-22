@@ -38,6 +38,12 @@ int storage_set_everyone(int doc_id, int level);
 /* What this user was given personally: a level, or -1 on error. */
 int storage_get_share(int doc_id, const char *user);
 int storage_set_share(int doc_id, const char *user, int level);   /* ACCESS_NONE removes it */
+/* Give a document a new name: 1, 0 if the name is taken, -1 on error. */
+int storage_rename_doc(int doc_id, const char *name);
+/* Delete a document with its lines, history, versions, shares and undo histories. 0 or -1. */
+int storage_delete_doc(int doc_id);
+/* Make `to` the owner instead of `from`, who keeps a share to edit. 0 or -1. */
+int storage_give_doc(int doc_id, const char *from, const char *to);
 /* "SHARES <n>\n", then "<user> <owner|edit|read|none>\n" per line: the owner,
  * everyone, and each user with a share. Caller frees. NULL on error. */
 char *storage_list_shares(int doc_id);

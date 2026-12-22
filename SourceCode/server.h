@@ -82,6 +82,8 @@ typedef struct Document {
     long rev;                       /* revision number, +1 per change */
     long load_rev;                  /* rev when loaded; changes before it are not in recent */
     OpRecord *recent;               /* the change that made revision r is at recent[r % OT_WINDOW] */
+    int deleted;                    /* DELETE: gone from the list and the database. Clients
+                                       that had it open keep the pointer, with no access. */
     History *histories;             /* each user's undo and redo lists */
     long undo_seq;                  /* the last UndoEntry.seq given out */
     pthread_mutex_t lock;           /* guards owner, everyone, buf, rev, recent and histories */
@@ -182,6 +184,8 @@ void for_each_document(void (*fn)(Document *d));
 /* Replies ERR and changes nothing if c may not read d. */
 void join_document(Client *c, Document *d);
 void open_command(Client *c, const char *name, int mode);
+void rename_command(Client *c, const char *name);
+void delete_command(Client *c, const char *name);
 
 /* ---------- access.c: who may read and change a document ---------- */
 
@@ -191,6 +195,7 @@ int may(const Client *c, int level);
 int require_access(Client *c, int level);
 void claim_command(Client *c);
 void share_command(Client *c, const char *args);
+void give_command(Client *c, const char *user);
 
 /* ---------- edits.c: changing a document ---------- */
 

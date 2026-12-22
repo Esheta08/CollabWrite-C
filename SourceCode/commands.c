@@ -115,6 +115,9 @@ void handle_command(Client *c, char *line) {
     else if ((args = match_cmd(line, "PASSWD")))   passwd_command(c, args);
     else if (strcmp(line, "CLAIM") == 0)      claim_command(c);
     else if ((args = match_cmd(line, "SHARE"))) share_command(c, args);
+    else if ((args = match_cmd(line, "GIVE")))   give_command(c, args);
+    else if ((args = match_cmd(line, "RENAME"))) rename_command(c, args);
+    else if ((args = match_cmd(line, "DELETE"))) delete_command(c, args);
     else if (strcmp(line, "SHARES") == 0)     reply_owned(c, storage_list_shares(d->id));
     else if ((args = match_cmd(line, "SESSION"))) session_command(c, args);
     else if (strcmp(line, "RESUME") == 0)     resume_command(c);

@@ -132,3 +132,78 @@ void open_command(Client *c, const char *name, int mode) {
     }
     join_document(c, d);
 }
+
+/* Holding docs_mutex: is this name taken by an open document or a saved one? */
+static int name_taken(const char *name) {
+    for (Document *d = g_docs; d; d = d->next)
+        if (strcmp(d->name, name) == 0) return 1;
+    return storage_find_doc(name) != 0;
+}
+
+/* RENAME <name>: owner only. Everyone in the document gets "RENAMED <old> <new>". */
+void rename_command(Client *c, const char *name) {
+    if (!valid_name(name, DOC_NAME_MAX)) {
+        replyf(c, "ERR document names are 1-%d letters, digits, '_', '-' or '.'\n", DOC_NAME_MAX);
+        return;
+    }
+    Document *d = c->doc;
+    pthread_mutex_lock(&docs_mutex);
+    pthread_mutex_lock(&d->lock);
+    if (require_access(c, ACCESS_OWNER)) {
+        int r = name_taken(name) ? 0 : storage_rename_doc(d->id, name);
+        if (r == 0) {
+            replyf(c, "ERR there is already a document called '%s'\n", name);
+        } else if (r < 0) {
+            replyf(c, "ERR storage error\n");
+        } else {
+            char old[DOC_NAME_MAX + 1];
+            snprintf(old, sizeof(old), "%s", d->name);
+            pthread_mutex_lock(&clients_mutex);       /* see require_access */
+            snprintf(d->name, sizeof(d->name), "%s", name);
+            pthread_mutex_unlock(&clients_mutex);
+            broadcast_docf(d, NULL, "RENAMED %s %s\n", old, name);
+            printf("[SERVER] %s renamed '%s' to '%s'\n", c->user, old, name);
+            fflush(stdout);
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_unlock(&docs_mutex);
+}
+
+/*
+ * DELETE <name>: owner only, and only the open document, named again so that
+ * it isn't deleted by mistake. Everyone in it gets "DELETED <name> <user>" and
+ * loses access; the one who deleted it is moved to the default document.
+ * The Document itself is kept (clients may still point to it), with deleted set.
+ */
+void delete_command(Client *c, const char *name) {
+    Document *d = c->doc;
+    int done = 0;
+    pthread_mutex_lock(&docs_mutex);
+    pthread_mutex_lock(&d->lock);
+    if (require_access(c, ACCESS_OWNER)) {
+        if (strcmp(name, d->name) != 0) {
+            replyf(c, "ERR usage: DELETE <name of the open document> (this is '%s')\n", d->name);
+        } else if (storage_delete_doc(d->id) < 0) {
+            replyf(c, "ERR storage error\n");
+        } else {
+            for (Document **p = &g_docs; *p; p = &(*p)->next)
+                if (*p == d) {
+                    *p = d->next;
+                    break;
+                }
+            broadcast_docf(d, NULL, "DELETED %s %s\n", d->name, c->user);
+            d->deleted = 1;
+            pthread_mutex_lock(&clients_mutex);
+            for (Client *o = clients; o; o = o->next)
+                if (o->doc == d) o->access = ACCESS_NONE;
+            pthread_mutex_unlock(&clients_mutex);
+            printf("[SERVER] %s deleted '%s'\n", c->user, d->name);
+            fflush(stdout);
+            done = 1;
+        }
+    }
+    pthread_mutex_unlock(&d->lock);
+    pthread_mutex_unlock(&docs_mutex);
+    if (done) open_command(c, DEFAULT_DOC, DOC_OPEN_OR_CREATE);
+}

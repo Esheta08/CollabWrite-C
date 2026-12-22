@@ -43,7 +43,8 @@ typedef struct { char name[64]; int line; } User;
 
 static DocSync doc;
 static char me[64] = "";
-static char docname[80] = "default";
+#define DEFAULT_DOC_NAME "default"
+static char docname[80] = DEFAULT_DOC_NAME;
 static const char *want_doc = NULL;    /* document named on the command line */
 static enum { NO_ACCESS, CAN_READ, CAN_EDIT, IS_OWNER } access_now = CAN_EDIT;
 static int open_after_login;           /* opening our document has to wait for the password */
@@ -388,6 +389,23 @@ static void discard_unsent(void) {
     keep_status = 1;
 }
 
+/* DELETED <name> <user>: the document we have open is gone. Whoever deleted it
+ * is moved to the default document by the server; everyone else opens it here. */
+static void document_deleted(const char *name, const char *by) {
+    if (strcmp(name, docname) != 0) return;
+    char path[128], saved[200] = "";
+    if (sync_busy(&doc)) {
+        if (save_copy(path, sizeof(path)) == 0) snprintf(saved, sizeof(saved), " Your unsent changes are in %s.", path);
+        else snprintf(saved, sizeof(saved), " Your unsent changes were lost.");
+        sync_discard(&doc);
+    }
+    access_now = NO_ACCESS;
+    nusers = 0;
+    if (strcmp(by, me) != 0) send_line("OPEN %s", DEFAULT_DOC_NAME);
+    set_status("'%s' was deleted by %s.%s", name, by, saved);
+    keep_status = 1;
+}
+
 /* ACCESS <none|read|edit|owner> <document>: what we may do has changed, or
  * this document has an owner (sent right after opening it). */
 static void access_changed(const char *level, const char *name) {
@@ -567,6 +585,7 @@ static void show_help(void) {
         "Ctrl+P         type any server command, e.g. VERSIONS, DIFF 1,",
         "               or REGISTER to protect your name with a password,",
         "               SHARE <user|everyone> <none|read|edit>, SHARES, CLAIM,",
+        "               GIVE <user>, RENAME <name>, DELETE <this document's name>,",
         "               RESTORE 2, HISTORY 20, BLAME, OPEN notes, LIST",
         "Ctrl+G         this help",
         "Ctrl+Q         quit",
@@ -672,6 +691,14 @@ static void handle_server_line(char *raw) {
         if (strcmp(a, ask_name) == 0) open_waiting_document();
     } else if (sscanf(line, "ACCESS %63s %79s", a, name) == 2) {
         access_changed(a, name);
+    } else if (sscanf(line, "RENAMED %63s %79s", a, name) == 2) {
+        if (strcmp(a, docname) == 0) {
+            snprintf(docname, sizeof(docname), "%s", name);
+            if (want_doc && strcmp(want_doc, a) == 0) want_doc = NULL;
+            set_status("'%s' is now called '%s'", a, name);
+        }
+    } else if (sscanf(line, "DELETED %79s %63s", name, a) == 2) {
+        document_deleted(name, a);
     } else if (sscanf(line, "REGISTERED %63s", a) == 1) {
         password_accepted(a);
         set_status("The name %s is now protected by your password", a);
