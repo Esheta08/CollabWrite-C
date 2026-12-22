@@ -9,6 +9,7 @@
 #include "storage.h"
 
 static Document *g_docs = NULL;
+static Document *g_deleted = NULL;   /* kept (emptied) for clients that still point to them */
 static pthread_mutex_t docs_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Document and user names: 1..max letters, digits, '_', '-' or '.'. */
@@ -174,7 +175,8 @@ void rename_command(Client *c, const char *name) {
  * DELETE <name>: owner only, and only the open document, named again so that
  * it isn't deleted by mistake. Everyone in it gets "DELETED <name> <user>" and
  * loses access; the one who deleted it is moved to the default document.
- * The Document itself is kept (clients may still point to it), with deleted set.
+ * The Document itself is kept (clients may still point to it), with deleted set,
+ * but its text and undo histories are freed: nobody may read them any more.
  */
 void delete_command(Client *c, const char *name) {
     Document *d = c->doc;
@@ -192,12 +194,16 @@ void delete_command(Client *c, const char *name) {
                     *p = d->next;
                     break;
                 }
+            d->next = g_deleted;
+            g_deleted = d;
             broadcast_docf(d, NULL, "DELETED %s %s\n", d->name, c->user);
             d->deleted = 1;
             pthread_mutex_lock(&clients_mutex);
             for (Client *o = clients; o; o = o->next)
                 if (o->doc == d) o->access = ACCESS_NONE;
             pthread_mutex_unlock(&clients_mutex);
+            clearBuffer(d->buf);
+            undo_clear(d);
             printf("[SERVER] %s deleted '%s'\n", c->user, d->name);
             fflush(stdout);
             done = 1;
