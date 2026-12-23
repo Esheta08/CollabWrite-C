@@ -93,9 +93,13 @@ class Term:
         ok=what in self.out; self.out=b""; return ok
     def keys(self,s): os.write(self.fd,s.encode()); self.pump()
     def end(self):
-        for _ in range(50):
+        # Wait by the clock: once the program has closed its terminal, pump()
+        # returns at once, so counting rounds gave it almost no time to exit.
+        end=time.time()+20                    # slower under sanitizers
+        while time.time()<end:
             self.pump(.1)
             if os.waitpid(self.pid,os.WNOHANG)[0]: return True
+            time.sleep(.05)
         os.kill(self.pid,9); os.waitpid(self.pid,0); return False
 def names():
     c=C(); c.send("OPEN default"); c.until("OPENED"); c.send("WHO"); n=int(c.until("USERS").split()[1])

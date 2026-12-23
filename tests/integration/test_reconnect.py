@@ -172,11 +172,11 @@ keys("Y"); srv.send_signal(signal.SIGCONT)
 check("editor: recovers, with the edit applied once", wait_doc([">> first line","from bob","second line!","offline textZY"], 40), doc())
 pump(2); screen=b""; kill(); wait_screen(b"OFFLINE"); keys("lost"); screen=b""; keys("\x11")
 check("editor: Ctrl+Q offline with unsent changes asks first", b"Ctrl+Q again" in screen and os.waitpid(pid,os.WNOHANG)[0]==0, screen[-300:])
-os.write(fd,b"\x11"); p=0
-for _ in range(100):
+os.write(fd,b"\x11"); p=0; end=time.time()+20   # by the clock, as in test_editor.py
+while time.time()<end:
     p,st=os.waitpid(pid,os.WNOHANG)
     if p: break
-    pump(.1)
+    pump(.1); time.sleep(.05)
 check("editor: second Ctrl+Q quits, reporting the loss", p==pid and os.WEXITSTATUS(st)==1, (p,st))
 start(); srv.send_signal(signal.SIGINT); srv.wait(20)
 LOG.seek(0); log=LOG.read()
